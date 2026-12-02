@@ -5,9 +5,45 @@ use crate::llm::{LLMAgent, LLMError, LLMResult, Tool};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 use tracing::Instrument;
+
+#[derive(Clone, Default)]
+pub(crate) struct CancelSignal {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelSignal {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn reset(&self) {
+        self.flag.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 
 /// ReAct 步骤类型
 /// ReAct step types
@@ -373,100 +409,7 @@ impl ReActAgent {
     /// 执行任务
     /// Execute task
     pub async fn run(&self, task: impl Into<String>) -> LLMResult<ReActResult> {
-        let task = task.into();
-        let task_id = uuid::Uuid::now_v7().to_string();
-        let start_time = std::time::Instant::now();
-
-        let mut steps = Vec::new();
-        let mut step_number = 0;
-
-        // 构建系统提示词
-        // Build system prompt
-        let system_prompt = self.build_system_prompt().await;
-
-        // 构建初始消息
-        // Build initial messages
-        let mut conversation = vec![format!("Task: {}", task)];
-
-        for iteration in 0..self.config.max_iterations {
-            step_number += 1;
-
-            // 获取 LLM 响应
-            // Get LLM response
-            let prompt = self.build_prompt(&system_prompt, &conversation).await;
-            let response = self.llm.ask(&prompt).await?;
-
-            // 解析响应
-            // Parse response
-            let parsed = self.parse_response(&response);
-
-            match parsed {
-                ParsedResponse::Thought(thought) => {
-                    steps.push(ReActStep::thought(&thought, step_number));
-                    conversation.push(format!("Thought: {}", thought));
-
-                    if self.config.verbose {
-                        tracing::info!("Thought: {}", thought);
-                    }
-                }
-                ParsedResponse::Action { tool, input } => {
-                    steps.push(ReActStep::action(&tool, &input, step_number));
-                    conversation.push(format!("Action: {}[{}]", tool, input));
-
-                    if self.config.verbose {
-                        tracing::info!("Action: {}[{}]", tool, input);
-                    }
-
-                    // 执行工具
-                    // Execute tool
-                    step_number += 1;
-                    let observation = self.execute_tool(&tool, &input).await;
-                    steps.push(ReActStep::observation(&observation, step_number));
-                    conversation.push(format!("Observation: {}", observation));
-
-                    if self.config.verbose {
-                        tracing::info!("Observation: {}", observation);
-                    }
-                }
-                ParsedResponse::FinalAnswer(answer) => {
-                    steps.push(ReActStep::final_answer(&answer, step_number));
-
-                    if self.config.verbose {
-                        tracing::info!("Final Answer: {}", answer);
-                    }
-
-                    return Ok(ReActResult::success(
-                        task_id,
-                        &task,
-                        answer,
-                        steps,
-                        iteration + 1,
-                        start_time.elapsed().as_millis() as u64,
-                    ));
-                }
-                ParsedResponse::Error(err) => {
-                    return Ok(ReActResult::failed(
-                        task_id,
-                        &task,
-                        err,
-                        steps,
-                        iteration + 1,
-                        start_time.elapsed().as_millis() as u64,
-                    ));
-                }
-            }
-        }
-
-        // 达到最大迭代次数
-        // Max iterations reached
-        Ok(ReActResult::failed(
-            task_id,
-            &task,
-            format!("Max iterations ({}) exceeded", self.config.max_iterations),
-            steps,
-            self.config.max_iterations,
-            start_time.elapsed().as_millis() as u64,
-        ))
+        self.run_internal(task.into(), None, None).await
     }
 
     /// 执行任务并实时流式返回步骤
@@ -476,7 +419,33 @@ impl ReActAgent {
         task: impl Into<String>,
         step_tx: tokio::sync::mpsc::Sender<ReActStep>,
     ) -> LLMResult<ReActResult> {
-        let task = task.into();
+        self.run_internal(task.into(), Some(step_tx), None).await
+    }
+
+    pub(crate) async fn run_cancellable(
+        &self,
+        task: impl Into<String>,
+        cancel: &CancelSignal,
+    ) -> LLMResult<ReActResult> {
+        self.run_internal(task.into(), None, Some(cancel)).await
+    }
+
+    pub(crate) async fn run_streaming_cancellable(
+        &self,
+        task: impl Into<String>,
+        step_tx: tokio::sync::mpsc::Sender<ReActStep>,
+        cancel: &CancelSignal,
+    ) -> LLMResult<ReActResult> {
+        self.run_internal(task.into(), Some(step_tx), Some(cancel))
+            .await
+    }
+
+    async fn run_internal(
+        &self,
+        task: String,
+        step_tx: Option<tokio::sync::mpsc::Sender<ReActStep>>,
+        cancel: Option<&CancelSignal>,
+    ) -> LLMResult<ReActResult> {
         let task_id = uuid::Uuid::now_v7().to_string();
         let start_time = std::time::Instant::now();
 
@@ -486,18 +455,48 @@ impl ReActAgent {
         let system_prompt = self.build_system_prompt().await;
         let mut conversation = vec![format!("Task: {}", task)];
 
-        for iteration in 0..self.config.max_iterations {
-            step_number += 1;
+        let cancelled_result = |steps: Vec<ReActStep>, iterations: usize| {
+            Ok(ReActResult::failed(
+                task_id.clone(),
+                &task,
+                "Task cancelled",
+                steps,
+                iterations,
+                start_time.elapsed().as_millis() as u64,
+            ))
+        };
 
+        for iteration in 0..self.config.max_iterations {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return cancelled_result(steps, iteration);
+            }
+
+            step_number += 1;
             let prompt = self.build_prompt(&system_prompt, &conversation).await;
-            let response = self.llm.ask(&prompt).await?;
+
+            let response = match cancel {
+                Some(sig) => {
+                    tokio::select! {
+                        biased;
+                        _ = sig.cancelled() => return cancelled_result(steps, iteration),
+                        res = self.llm.ask(&prompt) => res?,
+                    }
+                }
+                None => self.llm.ask(&prompt).await?,
+            };
+
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return cancelled_result(steps, iteration);
+            }
+
             let parsed = self.parse_response(&response);
 
             match parsed {
                 ParsedResponse::Thought(thought) => {
                     let step = ReActStep::thought(&thought, step_number);
-                    // Stream step immediately as it is produced
-                    let _ = step_tx.send(step.clone()).await;
+                    if let Some(ref tx) = step_tx {
+                        let _ = tx.send(step.clone()).await;
+                    }
                     steps.push(step);
                     conversation.push(format!("Thought: {}", thought));
 
@@ -507,7 +506,9 @@ impl ReActAgent {
                 }
                 ParsedResponse::Action { tool, input } => {
                     let step = ReActStep::action(&tool, &input, step_number);
-                    let _ = step_tx.send(step.clone()).await;
+                    if let Some(ref tx) = step_tx {
+                        let _ = tx.send(step.clone()).await;
+                    }
                     steps.push(step);
                     conversation.push(format!("Action: {}[{}]", tool, input));
 
@@ -515,11 +516,26 @@ impl ReActAgent {
                         tracing::info!("Action: {}[{}]", tool, input);
                     }
 
-                    // Execute tool
+                    if cancel.is_some_and(CancelSignal::is_cancelled) {
+                        return cancelled_result(steps, iteration);
+                    }
+
                     step_number += 1;
-                    let observation = self.execute_tool(&tool, &input).await;
+                    let observation = match cancel {
+                        Some(sig) => {
+                            tokio::select! {
+                                biased;
+                                _ = sig.cancelled() => return cancelled_result(steps, iteration),
+                                obs = self.execute_tool(&tool, &input) => obs,
+                            }
+                        }
+                        None => self.execute_tool(&tool, &input).await,
+                    };
+
                     let obs_step = ReActStep::observation(&observation, step_number);
-                    let _ = step_tx.send(obs_step.clone()).await;
+                    if let Some(ref tx) = step_tx {
+                        let _ = tx.send(obs_step.clone()).await;
+                    }
                     steps.push(obs_step);
                     conversation.push(format!("Observation: {}", observation));
 
@@ -529,7 +545,9 @@ impl ReActAgent {
                 }
                 ParsedResponse::FinalAnswer(answer) => {
                     let step = ReActStep::final_answer(&answer, step_number);
-                    let _ = step_tx.send(step.clone()).await;
+                    if let Some(ref tx) = step_tx {
+                        let _ = tx.send(step.clone()).await;
+                    }
                     steps.push(step);
 
                     if self.config.verbose {
