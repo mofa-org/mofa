@@ -43,6 +43,14 @@ pub struct PriorityScheduler {
     // Role-to-agent mapping
     agent_tasks: Arc<RwLock<HashMap<String, Vec<String>>>>, // Agent-to-task mapping
     task_priorities: Arc<RwLock<HashMap<String, TaskPriority>>>, // Task priority tracking
+    // Original submitted payload for every in-flight task, keyed by task_id.
+    //
+    // The priority queue owns a task's `TaskRequest` only until it is popped
+    // and dispatched. Preemption then has to rebuild a `TaskRequest` to
+    // re-enqueue the victim, and without a copy of the original it cannot
+    // recover `content`, `deadline` or `metadata`. Entries are inserted on
+    // submit and removed in `on_task_completed`, mirroring `task_priorities`.
+    task_contents: Arc<RwLock<HashMap<String, TaskRequest>>>,
 }
 
 impl PriorityScheduler {
@@ -55,6 +63,7 @@ impl PriorityScheduler {
             role_mapping: Arc::new(RwLock::new(HashMap::new())),
             agent_tasks: Arc::new(RwLock::new(HashMap::new())),
             task_priorities: Arc::new(RwLock::new(HashMap::new())),
+            task_contents: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -67,6 +76,10 @@ impl PriorityScheduler {
             submit_time: std::time::Instant::now(),
         };
         self.task_queue.write().await.push(priority_task);
+        self.task_contents
+            .write()
+            .await
+            .insert(task.task_id.clone(), task.clone());
         self.task_priorities
             .write()
             .await
@@ -92,6 +105,7 @@ impl PriorityScheduler {
         let mut agent_tasks = self.agent_tasks.write().await;
         let role_map = self.role_mapping.read().await;
         let mut task_priorities = self.task_priorities.write().await;
+        let task_contents = self.task_contents.read().await;
 
         while let Some(priority_task) = task_queue.pop() {
             let task = priority_task.task.clone(); // Clone instead of moving
@@ -171,14 +185,26 @@ impl PriorityScheduler {
                     // Re-enqueue the preempted task so it can be rescheduled
                     // to a different (or the same) agent in a future cycle.
                     if let Some(orig_priority) = task_priorities.remove(&low_priority_task_id) {
+                        // Restore the victim's OWN payload. `task` here is the
+                        // incoming high-priority task, so cloning its content
+                        // would dispatch the wrong work under the victim's id;
+                        // rebuilding deadline/metadata empty would silently
+                        // drop them. `task_priorities` stays authoritative for
+                        // priority, since the queue may re-rank the task.
                         let requeued = PriorityTask {
                             priority: orig_priority.clone(),
-                            task: TaskRequest {
-                                task_id: low_priority_task_id.clone(),
-                                content: task.content.clone(),
-                                priority: orig_priority.clone(),
-                                deadline: None,
-                                metadata: std::collections::HashMap::new(),
+                            task: match task_contents.get(&low_priority_task_id) {
+                                Some(original) => TaskRequest {
+                                    priority: orig_priority.clone(),
+                                    ..original.clone()
+                                },
+                                None => TaskRequest {
+                                    task_id: low_priority_task_id.clone(),
+                                    content: String::new(),
+                                    priority: orig_priority.clone(),
+                                    deadline: None,
+                                    metadata: std::collections::HashMap::new(),
+                                },
                             },
                             submit_time: std::time::Instant::now(),
                         };
@@ -244,6 +270,7 @@ impl PriorityScheduler {
         let mut task_status = self.task_status.write().await;
         let mut agent_tasks = self.agent_tasks.write().await;
         let mut task_priorities = self.task_priorities.write().await;
+        let task_contents = self.task_contents.read().await;
 
         // 检查目标智能体当前运行的任务
         // Check tasks currently running on the target agent
@@ -294,14 +321,23 @@ impl PriorityScheduler {
                 // Re-enqueue the preempted task for rescheduling
                 if let Some(orig_priority) = task_priorities.remove(&low_priority_task_id) {
                     let mut task_queue = self.task_queue.write().await;
+                    // Same restoration as the inlined path in `schedule()`:
+                    // an empty `content` here would dispatch a no-op task
+                    // under the victim's id and lose the work silently.
                     let requeued = PriorityTask {
                         priority: orig_priority.clone(),
-                        task: TaskRequest {
-                            task_id: low_priority_task_id.clone(),
-                            content: String::new(),
-                            priority: orig_priority.clone(),
-                            deadline: None,
-                            metadata: std::collections::HashMap::new(),
+                        task: match task_contents.get(&low_priority_task_id) {
+                            Some(original) => TaskRequest {
+                                priority: orig_priority.clone(),
+                                ..original.clone()
+                            },
+                            None => TaskRequest {
+                                task_id: low_priority_task_id.clone(),
+                                content: String::new(),
+                                priority: orig_priority.clone(),
+                                deadline: None,
+                                metadata: std::collections::HashMap::new(),
+                            },
                         },
                         submit_time: std::time::Instant::now(),
                     };
@@ -334,6 +370,7 @@ impl PriorityScheduler {
             // further purpose and would otherwise accumulate indefinitely.
             task_status.remove(task_id);
             task_priorities.remove(task_id);
+            self.task_contents.write().await.remove(task_id);
 
             // Remove completed task from agent's task list
             if let Some(tasks) = agent_tasks.get_mut(agent_id) {
@@ -353,6 +390,9 @@ impl PriorityScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mofa_kernel::MessageReceiver;
+    use mofa_kernel::agent::traits::AgentMetadata;
+    use mofa_kernel::agent::types::AgentState;
     use mofa_kernel::message::TaskPriority;
     use std::collections::HashMap;
     use tokio::time::{Duration, timeout};
@@ -652,6 +692,200 @@ mod tests {
         assert!(
             prios.contains_key("t-low"),
             "preempted task should be re-enqueued with its priority preserved"
+        );
+    }
+    /// Register `agent_id` on the bus for point-to-point messages from the
+    /// scheduler, and return a receiver for everything it is sent.
+    ///
+    /// This matters: `AgentBus::send_message` returns
+    /// `BusError::AgentNotRegistered` for an unknown receiver, and
+    /// `schedule()` propagates that with `?` *before* it reaches the
+    /// preemption cleanup. A preemption test that skips registration
+    /// therefore never executes the code it means to exercise.
+    async fn register_agent(bus: &AgentBus, agent_id: &str) -> MessageReceiver {
+        let meta = AgentMetadata {
+            id: agent_id.to_string(),
+            name: agent_id.to_string(),
+            description: None,
+            version: None,
+            capabilities: Default::default(),
+            state: AgentState::Ready,
+        };
+        let mode = CommunicationMode::PointToPoint("scheduler".to_string());
+        bus.register_channel(&meta, mode.clone())
+            .await
+            .expect("agent channel must register");
+        bus.subscribe(agent_id, mode)
+            .await
+            .expect("agent must be able to subscribe")
+    }
+
+    /// Regression test for the preemption payload-loss bug.
+    ///
+    /// A preempted task must be rescheduled with *its own* content, deadline
+    /// and metadata. Before the fix the inlined re-enqueue in `schedule()`
+    /// copied the incoming high-priority task's `content` and reset
+    /// `deadline`/`metadata`, so the victim was redispatched carrying the
+    /// wrong work — silently.
+    #[tokio::test]
+    async fn test_preempted_task_is_redispatched_with_its_own_payload() {
+        let bus = Arc::new(AgentBus::new());
+        let mut rx = register_agent(&bus, "agent-1").await;
+        let scheduler = PriorityScheduler::new(bus.clone()).await;
+        {
+            let mut roles = scheduler.role_mapping.write().await;
+            roles.insert("worker".to_string(), vec!["agent-1".to_string()]);
+        }
+
+        // Submit the victim through the public API so its payload is recorded.
+        let mut low = make_task("t-low", TaskPriority::Low);
+        low.content = "process-order-123".to_string();
+        low.deadline = Some(Duration::from_secs(42));
+        low.metadata
+            .insert("tenant".to_string(), "acme".to_string());
+        timeout(Duration::from_secs(2), scheduler.submit_task(low))
+            .await
+            .expect("submitting the low-priority task must not hang")
+            .expect("submitting the low-priority task must succeed");
+
+        // Preempt it with a Critical task carrying deliberately different content.
+        let mut critical = make_task("t-critical", TaskPriority::Critical);
+        critical.content = "URGENT-unrelated-payload".to_string();
+        timeout(Duration::from_secs(2), scheduler.submit_task(critical))
+            .await
+            .expect("submitting the critical task must not hang")
+            .expect("submitting the critical task must succeed");
+
+        // Drain the bus and keep the LAST dispatch addressed to t-low: that is
+        // the redispatch that followed preemption.
+        let mut last_low_dispatch: Option<String> = None;
+        let mut saw_preemption = false;
+        while let Ok(Ok(msg)) = timeout(Duration::from_millis(50), rx.recv()).await {
+            match msg {
+                AgentMessage::TaskRequest { task_id, content } if task_id == "t-low" => {
+                    last_low_dispatch = Some(content);
+                }
+                AgentMessage::Event(AgentEvent::TaskPreempted(id)) if id == "t-low" => {
+                    saw_preemption = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(
+            saw_preemption,
+            "the low-priority task should have been preempted; the test is \
+             vacuous if this never happened"
+        );
+        let content = last_low_dispatch.expect("t-low must be redispatched after preemption");
+        assert_eq!(
+            content, "process-order-123",
+            "redispatched task carried the wrong payload - the preempted \
+             task's own content must survive re-enqueue"
+        );
+
+        // deadline and metadata must survive too.
+        let contents = scheduler.task_contents.read().await;
+        let restored = contents.get("t-low").expect("payload must be retained");
+        assert_eq!(restored.deadline, Some(Duration::from_secs(42)));
+        assert_eq!(
+            restored.metadata.get("tenant").map(String::as_str),
+            Some("acme")
+        );
+    }
+
+    /// The standalone `preempt_low_priority_task` path used `String::new()`,
+    /// discarding the payload entirely. It currently has no callers, so this
+    /// guards against the landmine being armed when it is wired up.
+    #[tokio::test]
+    async fn test_standalone_preempt_restores_payload() {
+        let bus = Arc::new(AgentBus::new());
+        let _rx = register_agent(&bus, "agent-1").await;
+        let scheduler = PriorityScheduler::new(bus).await;
+
+        let mut low = make_task("t-low", TaskPriority::Low);
+        low.content = "keep-me".to_string();
+        low.metadata.insert("k".to_string(), "v".to_string());
+
+        scheduler
+            .agent_load
+            .write()
+            .await
+            .insert("agent-1".to_string(), 1);
+        scheduler
+            .task_status
+            .write()
+            .await
+            .insert("t-low".to_string(), SchedulingStatus::Running);
+        scheduler
+            .agent_tasks
+            .write()
+            .await
+            .insert("agent-1".to_string(), vec!["t-low".to_string()]);
+        scheduler
+            .task_priorities
+            .write()
+            .await
+            .insert("t-low".to_string(), TaskPriority::Low);
+        scheduler
+            .task_contents
+            .write()
+            .await
+            .insert("t-low".to_string(), low);
+
+        let critical = make_task("t-critical", TaskPriority::Critical);
+        scheduler
+            .preempt_low_priority_task("agent-1", &critical)
+            .await
+            .expect("preemption must succeed");
+
+        let queue = scheduler.task_queue.read().await;
+        let requeued = queue
+            .iter()
+            .find(|pt| pt.task.task_id == "t-low")
+            .expect("preempted task must be re-enqueued");
+        assert_eq!(
+            requeued.task.content, "keep-me",
+            "re-enqueued task must keep its original content, not String::new()"
+        );
+        assert_eq!(
+            requeued.task.metadata.get("k").map(String::as_str),
+            Some("v")
+        );
+    }
+
+    /// `task_contents` must not grow without bound: completing a task evicts
+    /// its payload, matching the existing policy for `task_status` and
+    /// `task_priorities`.
+    #[tokio::test]
+    async fn test_completed_task_payload_is_evicted() {
+        let bus = Arc::new(AgentBus::new());
+        let _rx = register_agent(&bus, "agent-1").await;
+        let scheduler = PriorityScheduler::new(bus).await;
+        {
+            let mut roles = scheduler.role_mapping.write().await;
+            roles.insert("worker".to_string(), vec!["agent-1".to_string()]);
+        }
+
+        timeout(
+            Duration::from_secs(2),
+            scheduler.submit_task(make_task("t-1", TaskPriority::Normal)),
+        )
+        .await
+        .expect("submit must not hang")
+        .expect("submit must succeed");
+        assert!(scheduler.task_contents.read().await.contains_key("t-1"));
+
+        timeout(
+            Duration::from_secs(2),
+            scheduler.on_task_completed("agent-1", "t-1"),
+        )
+        .await
+        .expect("completion must not hang")
+        .expect("completion must succeed");
+        assert!(
+            !scheduler.task_contents.read().await.contains_key("t-1"),
+            "payload for a completed task must be evicted to bound memory"
         );
     }
 }
