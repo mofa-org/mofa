@@ -91,12 +91,18 @@ pub enum McpTransportConfig {
     /// ```rust,ignore
     /// let config = McpTransportConfig::Http {
     ///     url: "http://localhost:8080/mcp".to_string(),
+    ///     auth_token: None,
     /// };
     /// ```
     Http {
         /// 服务器 URL
         /// Server URL
         url: String,
+        /// Bearer 令牌 (不含 `Bearer ` 前缀)，用于需要认证的远程服务器
+        /// Bearer token (without the `Bearer ` prefix) for remote servers
+        /// that require authentication, e.g. Floo's MCP server.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_token: Option<String>,
     },
 }
 
@@ -142,7 +148,10 @@ impl McpServerConfig {
     pub fn http(name: impl Into<String>, url: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            transport: McpTransportConfig::Http { url: url.into() },
+            transport: McpTransportConfig::Http {
+                url: url.into(),
+                auth_token: None,
+            },
             auto_connect: true,
         }
     }
@@ -152,6 +161,18 @@ impl McpServerConfig {
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         if let McpTransportConfig::Stdio { ref mut env, .. } = self.transport {
             env.insert(key.into(), value.into());
+        }
+        self
+    }
+
+    /// 设置 Bearer 令牌 (仅对 HTTP 有效)
+    /// Sets the Bearer token (only valid for HTTP)
+    ///
+    /// Pass the bare token, without the `Bearer ` prefix; the transport
+    /// sends it as `Authorization: Bearer <token>`.
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        if let McpTransportConfig::Http { ref mut auth_token, .. } = self.transport {
+            *auth_token = Some(token.into());
         }
         self
     }
@@ -314,13 +335,15 @@ mod tests {
 
     #[test]
     fn test_mcp_server_config_http() {
-        let config = McpServerConfig::http("api-server", "http://localhost:8080/mcp");
+        let config = McpServerConfig::http("api-server", "http://localhost:8080/mcp")
+            .with_bearer_token("test-token");
 
         assert_eq!(config.name, "api-server");
         assert!(config.auto_connect);
 
-        if let McpTransportConfig::Http { url } = &config.transport {
+        if let McpTransportConfig::Http { url, auth_token } = &config.transport {
             assert_eq!(url, "http://localhost:8080/mcp");
+            assert_eq!(auth_token.as_deref(), Some("test-token"));
         } else {
             panic!("Expected Http transport");
             // 应当为 Http 传输方式
