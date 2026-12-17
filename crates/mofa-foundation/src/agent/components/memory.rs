@@ -5,7 +5,7 @@
 //! Defines the Agent's memory and state persistence capabilities
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use mofa_kernel::agent::error::AgentError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -471,21 +471,39 @@ impl FileBasedStorage {
     /// 获取最近 N 天的记忆
     /// Get memories from the last N days
     pub async fn get_recent_memories_files(&self, days: u32) -> AgentResult<String> {
+        // Take a single clock snapshot so every day offset is computed from the
+        // same reference point, even if the loop runs across midnight.
+        let now = Utc::now();
+        self.get_recent_memories_files_at(days, now).await
+    }
+
+    /// Collect daily memory files for the `days` days ending at `reference_time`
+    /// (newest first), joined by a `---` separator.
+    ///
+    /// Missing files are skipped. The file is read directly instead of checking
+    /// `exists()` first, which avoids a TOCTOU race where a file is removed
+    /// between the check and the read.
+    async fn get_recent_memories_files_at(
+        &self,
+        days: u32,
+        reference_time: DateTime<Utc>,
+    ) -> AgentResult<String> {
         let mut memories = Vec::new();
 
         for i in 0..days {
-            let date = Utc::now() - chrono::Duration::days(i as i64);
+            let date = reference_time - chrono::Duration::days(i64::from(i));
             let date_str = date.format("%Y-%m-%d").to_string();
             let file_path = self.memory_dir.join(format!("{}.md", date_str));
 
-            if file_path.exists() {
-                let content = tokio::fs::read_to_string(&file_path).await.map_err(|e| {
-                    AgentError::IoError(format!(
+            match tokio::fs::read_to_string(&file_path).await {
+                Ok(content) => memories.push(content),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(AgentError::IoError(format!(
                         "Failed to read memory file {:?}: {}",
-                        file_path, e
-                    ))
-                })?;
-                memories.push(content);
+                        file_path, err
+                    )));
+                }
             }
         }
 
@@ -740,5 +758,184 @@ impl Memory for FileBasedStorage {
 
     fn memory_type(&self) -> &str {
         "file-based"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use tempfile::TempDir;
+
+    const SEPARATOR: &str = "\n\n---\n\n";
+
+    async fn new_storage() -> (TempDir, FileBasedStorage) {
+        let tmp = TempDir::new().expect("create temp dir");
+        let storage = FileBasedStorage::new(tmp.path())
+            .await
+            .expect("create file-based storage");
+        (tmp, storage)
+    }
+
+    async fn write_day(storage: &FileBasedStorage, date: &str, content: &str) {
+        let path = storage.memory_dir.join(format!("{}.md", date));
+        tokio::fs::write(&path, content)
+            .await
+            .expect("write memory file");
+    }
+
+    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, m, d, h, min, s)
+            .single()
+            .expect("valid UTC timestamp")
+    }
+
+    #[tokio::test]
+    async fn recent_memories_skip_missing_days_and_respect_window() {
+        let (_tmp, storage) = new_storage().await;
+        let reference = utc(2026, 1, 10, 12, 0, 0);
+
+        write_day(&storage, "2026-01-10", "day 10").await;
+        // 2026-01-09 is intentionally missing (gap).
+        write_day(&storage, "2026-01-08", "day 08").await;
+        // 2026-01-07 is intentionally missing (gap at the window edge).
+        // Outside the 4-day window; must be excluded.
+        write_day(&storage, "2026-01-06", "day 06").await;
+        // Future date relative to the reference; must be excluded.
+        write_day(&storage, "2026-01-11", "day 11").await;
+
+        let result = storage
+            .get_recent_memories_files_at(4, reference)
+            .await
+            .expect("read recent memories");
+
+        assert_eq!(result, format!("day 10{SEPARATOR}day 08"));
+    }
+
+    #[tokio::test]
+    async fn recent_memories_zero_days_returns_empty() {
+        let (_tmp, storage) = new_storage().await;
+        let reference = utc(2026, 1, 10, 12, 0, 0);
+        write_day(&storage, "2026-01-10", "day 10").await;
+
+        let result = storage
+            .get_recent_memories_files_at(0, reference)
+            .await
+            .expect("zero-day lookup succeeds");
+        assert_eq!(result, "");
+
+        let result = storage
+            .get_recent_memories_files(0)
+            .await
+            .expect("zero-day lookup succeeds via public API");
+        assert_eq!(result, "");
+    }
+
+    #[tokio::test]
+    async fn recent_memories_empty_directory_returns_empty() {
+        let (_tmp, storage) = new_storage().await;
+
+        let result = storage
+            .get_recent_memories_files(7)
+            .await
+            .expect("empty directory lookup succeeds");
+        assert_eq!(result, "");
+    }
+
+    #[tokio::test]
+    async fn recent_memories_missing_directory_returns_empty() {
+        let (_tmp, storage) = new_storage().await;
+        tokio::fs::remove_dir_all(&storage.memory_dir)
+            .await
+            .expect("remove memory directory");
+
+        let result = storage
+            .get_recent_memories_files(3)
+            .await
+            .expect("missing directory is treated as no memories");
+        assert_eq!(result, "");
+    }
+
+    #[tokio::test]
+    async fn recent_memories_fixed_reference_crosses_month_boundary() {
+        let (_tmp, storage) = new_storage().await;
+        // Last second of the day: every offset must still be derived from this
+        // single snapshot, yielding 03-01, 02-28, 02-27 (2026 is not a leap year).
+        let reference = utc(2026, 3, 1, 23, 59, 59);
+
+        write_day(&storage, "2026-03-01", "mar 01").await;
+        write_day(&storage, "2026-02-28", "feb 28").await;
+        write_day(&storage, "2026-02-27", "feb 27").await;
+        write_day(&storage, "2026-02-26", "feb 26").await;
+        write_day(&storage, "2026-03-02", "mar 02").await;
+
+        let result = storage
+            .get_recent_memories_files_at(3, reference)
+            .await
+            .expect("read recent memories");
+
+        assert_eq!(result, format!("mar 01{SEPARATOR}feb 28{SEPARATOR}feb 27"));
+    }
+
+    #[tokio::test]
+    async fn recent_memories_fixed_reference_crosses_leap_day() {
+        let (_tmp, storage) = new_storage().await;
+        // 2028 is a leap year, so the day before 03-01 is 02-29.
+        let reference = utc(2028, 3, 1, 0, 0, 0);
+
+        write_day(&storage, "2028-03-01", "mar 01").await;
+        write_day(&storage, "2028-02-29", "feb 29").await;
+        write_day(&storage, "2028-02-28", "feb 28").await;
+
+        let result = storage
+            .get_recent_memories_files_at(2, reference)
+            .await
+            .expect("read recent memories");
+
+        assert_eq!(result, format!("mar 01{SEPARATOR}feb 29"));
+    }
+
+    #[tokio::test]
+    async fn recent_memories_propagates_non_not_found_io_errors() {
+        let (_tmp, storage) = new_storage().await;
+        let reference = utc(2026, 1, 10, 12, 0, 0);
+
+        // A directory where a file is expected makes `read_to_string` fail with
+        // an error other than `NotFound` on Linux, macOS and Windows.
+        write_day(&storage, "2026-01-10", "day 10").await;
+        tokio::fs::create_dir(storage.memory_dir.join("2026-01-09.md"))
+            .await
+            .expect("create directory in place of memory file");
+
+        let err = storage
+            .get_recent_memories_files_at(3, reference)
+            .await
+            .expect_err("non-NotFound I/O error must propagate");
+
+        match err {
+            AgentError::IoError(msg) => {
+                assert!(
+                    msg.contains("2026-01-09.md"),
+                    "error should name the failing file: {msg}"
+                );
+            }
+            other => panic!("expected AgentError::IoError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn recent_memories_public_entry_point_reads_today() {
+        let (_tmp, storage) = new_storage().await;
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        write_day(&storage, &today, "today's notes").await;
+
+        // Use a 2-day window so the test stays stable if it runs across midnight
+        // UTC (today's file then becomes yesterday's and is still in range).
+        let result = storage
+            .get_recent_memories_files(2)
+            .await
+            .expect("read recent memories");
+
+        assert_eq!(result, "today's notes");
     }
 }
