@@ -94,6 +94,17 @@ impl AgentBus {
             return Ok(());
         }
 
+        // PubSub 模式需注册订阅者映射
+        // PubSub mode requires registering subscriber mapping
+        // Done before the early return so an agent that left the topic can join it again.
+        if let CommunicationMode::PubSub(topic) = &mode {
+            let mut topic_subs = self.topic_subscribers.write().await;
+            topic_subs
+                .entry(topic.clone())
+                .or_default()
+                .insert(id.clone());
+        }
+
         // 如果通道已存在，直接返回
         // If the channel already exists, return directly
         if entry.contains_key(&mode) {
@@ -104,16 +115,6 @@ impl AgentBus {
         // Create a new broadcast channel
         let (sender, _) = broadcast::channel(DEFAULT_BROADCAST_CHANNEL_CAPACITY);
         entry.insert(mode.clone(), sender);
-
-        // PubSub 模式需注册订阅者映射
-        // PubSub mode requires registering subscriber mapping
-        if let CommunicationMode::PubSub(topic) = &mode {
-            let mut topic_subs = self.topic_subscribers.write().await;
-            topic_subs
-                .entry(topic.clone())
-                .or_default()
-                .insert(id.clone());
-        }
 
         Ok(())
     }
@@ -252,6 +253,32 @@ mod tests {
             capabilities: AgentCapabilities::default(),
             state: AgentState::Ready,
         }
+    }
+
+    #[tokio::test]
+    async fn pubsub_delivers_again_after_unsubscribe_and_register() {
+        let bus = AgentBus::new();
+        let agent = test_agent_metadata("agent");
+        let topic = CommunicationMode::PubSub("news".to_string());
+        let message = AgentMessage::TaskRequest {
+            task_id: "task-1".to_string(),
+            content: "payload".to_string(),
+        };
+
+        bus.register_channel(&agent, topic.clone()).await.unwrap();
+        bus.unsubscribe_topic("agent", "news").await.unwrap();
+        bus.register_channel(&agent, topic.clone()).await.unwrap();
+        let mut receiver = bus.subscribe("agent", topic.clone()).await.unwrap();
+
+        bus.send_message("publisher", topic, &message)
+            .await
+            .unwrap();
+
+        let received = timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("re-registered subscriber did not receive the message")
+            .unwrap();
+        assert!(matches!(received, AgentMessage::TaskRequest { .. }));
     }
 
     #[tokio::test]
