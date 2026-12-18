@@ -17,13 +17,10 @@ use serde::de::DeserializeOwned;
 use std::path::Path;
 use std::sync::LazyLock;
 
-/// Cached regex for braced env var syntax: `${VAR_NAME}`
-static ENV_VAR_BRACED_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap());
-
-/// Cached regex for simple env var syntax: `$VAR_NAME`
-static ENV_VAR_SIMPLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$([A-Za-z_][A-Za-z0-9_]*)\b").unwrap());
+/// Cached regex for `${VAR_NAME}` (group 1) or `$VAR_NAME` (group 2)
+static ENV_VAR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)\b").unwrap()
+});
 
 /// Configuration format detection error
 #[derive(Debug, thiserror::Error)]
@@ -103,26 +100,16 @@ pub fn detect_format(path: &str) -> ConfigResult<FileFormat> {
 /// unsafe { std::env::remove_var("DATABASE_URL"); }
 /// ```
 pub fn substitute_env_vars(content: &str) -> String {
-    let mut result = content.to_string();
-
-    // Match ${VAR_NAME} pattern (braced syntax - higher priority)
-    result = ENV_VAR_BRACED_RE
-        .replace_all(&result, |caps: &regex::Captures| {
-            let var_name = &caps[1];
+    // A single pass, so a `$` inside a substituted value is never expanded again.
+    ENV_VAR_RE
+        .replace_all(content, |caps: &regex::Captures| {
+            let var_name = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .map_or("", |m| m.as_str());
             std::env::var(var_name).unwrap_or_else(|_| caps[0].to_string())
         })
-        .to_string();
-
-    // Match $VAR_NAME pattern (non-braced, but only if not already substituted)
-    // This regex matches $ followed by a valid identifier name
-    result = ENV_VAR_SIMPLE_RE
-        .replace_all(&result, |caps: &regex::Captures| {
-            let var_name = &caps[1];
-            std::env::var(var_name).unwrap_or_else(|_| caps[0].to_string())
-        })
-        .to_string();
-
-    result
+        .into_owned()
 }
 
 /// Load configuration from a file
