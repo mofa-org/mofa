@@ -367,6 +367,24 @@ llm:
     }
 
     #[test]
+    fn test_substituted_value_is_not_expanded_again() {
+        unsafe {
+            std::env::set_var("MOFA_TEST_DOLLAR_SECRET", "pa$MOFA_TEST_DOLLAR_USER");
+            std::env::set_var("MOFA_TEST_DOLLAR_USER", "admin");
+        }
+
+        let braced = substitute_env_vars("password: ${MOFA_TEST_DOLLAR_SECRET}");
+        let simple = substitute_env_vars("password: $MOFA_TEST_DOLLAR_SECRET");
+
+        unsafe {
+            std::env::remove_var("MOFA_TEST_DOLLAR_SECRET");
+            std::env::remove_var("MOFA_TEST_DOLLAR_USER");
+        }
+        assert_eq!(braced, "password: pa$MOFA_TEST_DOLLAR_USER");
+        assert_eq!(simple, "password: pa$MOFA_TEST_DOLLAR_USER");
+    }
+
+    #[test]
     fn test_partial_env_var_substitution() {
         unsafe {
             std::env::set_var("HOST", "localhost");
