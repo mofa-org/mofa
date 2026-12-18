@@ -355,20 +355,51 @@ impl NodePolicy {
 }
 
 // ============================================================================
-// Serde helper for Duration (seconds as u64)
+// Serde helper for Duration (seconds, fractional when needed)
 // ============================================================================
 
 mod duration_serde {
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
     use std::time::Duration;
 
+    // Whole seconds stay an integer so existing configs and serialized policies are unchanged.
     pub fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_u64(d.as_secs())
+        if d.subsec_nanos() == 0 {
+            s.serialize_u64(d.as_secs())
+        } else {
+            s.serialize_f64(d.as_secs_f64())
+        }
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
-        let secs = u64::deserialize(d)?;
-        Ok(Duration::from_secs(secs))
+        d.deserialize_any(SecondsVisitor)
+    }
+
+    struct SecondsVisitor;
+
+    impl Visitor<'_> for SecondsVisitor {
+        type Value = Duration;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a non-negative number of seconds")
+        }
+
+        fn visit_u64<E: de::Error>(self, secs: u64) -> Result<Duration, E> {
+            Ok(Duration::from_secs(secs))
+        }
+
+        fn visit_i64<E: de::Error>(self, secs: i64) -> Result<Duration, E> {
+            u64::try_from(secs)
+                .map(Duration::from_secs)
+                .map_err(|_| E::invalid_value(de::Unexpected::Signed(secs), &self))
+        }
+
+        fn visit_f64<E: de::Error>(self, secs: f64) -> Result<Duration, E> {
+            Duration::try_from_secs_f64(secs)
+                .map_err(|_| E::invalid_value(de::Unexpected::Float(secs), &self))
+        }
     }
 }
 
@@ -471,6 +502,24 @@ mod tests {
         assert_eq!(restored.max_retries, 2);
         assert_eq!(restored.fallback_node.as_deref(), Some("fallback"));
         assert_eq!(restored.circuit_reset_after, Duration::from_secs(45));
+        assert!(json.contains("\"circuit_reset_after\":45"));
+    }
+
+    #[test]
+    fn test_policy_serialization_keeps_subsecond_reset() {
+        let policy = NodePolicy {
+            circuit_reset_after: Duration::from_millis(1_500),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&policy).unwrap();
+        let restored: NodePolicy = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.circuit_reset_after, Duration::from_millis(1_500));
+    }
+
+    #[test]
+    fn test_policy_deserialization_rejects_negative_reset() {
+        let json = r#"{"max_retries":0,"retry_backoff_ms":100,"retry_condition":"Never","fallback_node":null,"circuit_open_after":5,"circuit_reset_after":-1.5}"#;
+        assert!(serde_json::from_str::<NodePolicy>(json).is_err());
     }
 
     // --- CircuitBreakerState ---
