@@ -161,13 +161,25 @@ impl AgentBus {
                     .map_err(|e| BusError::SendFailed(e.to_string()))?;
             }
             CommunicationMode::PubSub(ref topic) => {
-                let topic_subs = self.topic_subscribers.read().await;
-                let subscribers = topic_subs.get(topic).ok_or_else(|| {
-                    BusError::ChannelNotFound(format!("No subscribers for topic: {}", topic))
-                })?;
+                // Copy and release topic_subscribers before locking agent_channels:
+                // register_channel takes them in the opposite order.
+                let subscribers: Vec<String> = {
+                    let topic_subs = self.topic_subscribers.read().await;
+                    topic_subs
+                        .get(topic)
+                        .ok_or_else(|| {
+                            BusError::ChannelNotFound(format!(
+                                "No subscribers for topic: {}",
+                                topic
+                            ))
+                        })?
+                        .iter()
+                        .cloned()
+                        .collect()
+                };
                 let agent_channels = self.agent_channels.read().await;
 
-                for sub_id in subscribers {
+                for sub_id in &subscribers {
                     let Some(channels) = agent_channels.get(sub_id) else {
                         continue;
                     };
@@ -358,5 +370,44 @@ mod tests {
             .expect("receive_message returned error");
         // received is an AgentMessage, so it successfully received.
         assert!(matches!(received, AgentMessage::TaskRequest { .. }));
+    }
+
+    #[tokio::test]
+    async fn pubsub_send_does_not_deadlock_with_register_channel() {
+        let bus = AgentBus::new();
+        let topic = CommunicationMode::PubSub("news".to_string());
+        bus.register_channel(&test_agent_metadata("subscriber"), topic.clone())
+            .await
+            .unwrap();
+
+        // Hold the lock register_channel takes first, then start a PubSub send.
+        let channels_guard = bus.agent_channels.write().await;
+        let bus_for_send = bus.clone();
+        let send_task = tokio::spawn(async move {
+            bus_for_send
+                .send_message(
+                    "publisher",
+                    topic,
+                    &AgentMessage::TaskRequest {
+                        task_id: "task-1".to_string(),
+                        content: "payload".to_string(),
+                    },
+                )
+                .await
+        });
+        sleep(Duration::from_millis(50)).await;
+
+        // register_channel's next step: it must not wait on a lock the blocked send holds.
+        let topics_guard = timeout(Duration::from_millis(300), bus.topic_subscribers.write())
+            .await
+            .expect("send_message holds topic_subscribers while waiting for agent_channels");
+        drop(topics_guard);
+        drop(channels_guard);
+
+        timeout(Duration::from_secs(1), send_task)
+            .await
+            .expect("send task timed out")
+            .expect("send task join failed")
+            .unwrap();
     }
 }
