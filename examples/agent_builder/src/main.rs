@@ -3,9 +3,9 @@
 //! Demonstrates constructing agents via the fluent [`AgentBuilder`] API and
 //! loading them from TOML/YAML profiles.
 //!
-//! Two agents are built — an "analyst" and a "researcher" — registered in an
-//! [`AgentRegistry`], and a task is routed to one of them.  A mock LLM is
-//! used so the example runs without an API key.
+//! The analyst and researcher profiles select tools from the same registry.
+//! A third agent is built entirely in code. All three use a mock LLM so the
+//! example runs offline without an API key.
 //!
 //! To adapt this for a real OpenAI provider, wrap it in a newtype that
 //! implements `mofa_sdk::agent::LLMProvider` (the kernel trait).
@@ -21,7 +21,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tracing::info;
 
-use mofa_sdk::agent::{AgentBuilder, AgentProfile, AgentRegistry, LLMProvider};
+use mofa_sdk::agent::{
+    AgentBuilder, AgentProfile, AgentRegistry, DateTimeTool, JsonParseTool, LLMProvider,
+    SimpleToolRegistry, ToolRegistry, as_tool,
+};
 use mofa_sdk::kernel::{AgentResult, ChatCompletionRequest, ChatCompletionResponse, TokenUsage};
 
 // ---------------------------------------------------------------------------
@@ -32,6 +35,7 @@ name = "analyst"
 description = "Financial analysis specialist"
 system_prompt = "You are a financial analyst. Provide concise, data-driven assessments."
 model = "gpt-4o"
+tool_names = ["json_parse"]
 max_iterations = 6
 temperature = 0.2
 max_tokens = 1024
@@ -47,6 +51,7 @@ system_prompt: |
   You are a thorough research assistant. Break complex questions into
   sub-questions, gather evidence, and synthesise a clear answer.
 model: gpt-4o-mini
+tool_names: [datetime]
 max_iterations: 10
 temperature: 0.5
 ";
@@ -90,6 +95,11 @@ impl LLMProvider for MockLLM {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_env_filter("info").init();
 
+    // Each profile selects only the local tools it needs.
+    let mut tools = SimpleToolRegistry::new();
+    tools.register(as_tool(JsonParseTool))?;
+    tools.register(as_tool(DateTimeTool))?;
+
     // ------------------------------------------------------------------
     // 1. Build the analyst agent from a TOML profile
     // ------------------------------------------------------------------
@@ -100,15 +110,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let analyst_llm: Arc<dyn LLMProvider> =
-        Arc::new(MockLLM::new("NVDA market cap is approximately $3.2T as of Q4 2025."));
+        Arc::new(MockLLM::new("The sample data shows a market cap of $3.2T."));
 
     let analyst = analyst_profile
         .to_builder()
         .llm(analyst_llm)
-        .build()
+        .build_with_registry(&tools)
         .await?;
 
-    info!("Analyst agent built (id={})", analyst.base().id());
+    info!(
+        "Analyst tools: {:?}",
+        analyst.tools().read().await.list_names()
+    );
 
     // ------------------------------------------------------------------
     // 2. Build the researcher agent from a YAML profile
@@ -125,10 +138,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let researcher = researcher_profile
         .to_builder()
         .llm(researcher_llm)
+        .tool_registry(Arc::new(tools))
         .build()
         .await?;
 
-    info!("Researcher agent built (id={})", researcher.base().id());
+    info!(
+        "Researcher tools: {:?}",
+        researcher.tools().read().await.list_names()
+    );
 
     // ------------------------------------------------------------------
     // 3. Build a third agent entirely in code using the fluent API

@@ -14,22 +14,27 @@
 //! # Example
 //!
 //! ```rust,ignore
-//! use std::sync::Arc;
-//! use mofa_foundation::agent::builder::{AgentBuilder, AgentProfile, AgentRegistry};
+//! use mofa_foundation::agent::{
+//!     AgentBuilder, AgentProfile, AgentRegistry, EchoTool, FileReadTool, HttpTool,
+//!     SimpleToolRegistry, ToolRegistry, as_tool,
+//! };
 //!
 //! // Build from code
 //! let agent = AgentBuilder::new()
 //!     .name("analyst")
 //!     .system_prompt("You are a financial analyst.")
-//!     .llm(llm_provider)
-//!     .with_tool(HttpTool::new())
+//!     .llm(llm_provider.clone())
+//!     .with_tool(EchoTool)
 //!     .model("gpt-4o")
 //!     .build()
 //!     .await?;
 //!
-//! // Build from a TOML profile
+//! // Resolve the tools requested by a TOML profile
+//! let mut tools = SimpleToolRegistry::new();
+//! tools.register(as_tool(HttpTool))?;
+//! tools.register(as_tool(FileReadTool))?;
 //! let profile = AgentProfile::from_toml(include_str!("analyst.toml"))?;
-//! let agent2 = profile.to_builder().llm(llm_provider).build().await?;
+//! let agent2 = profile.to_builder().llm(llm_provider).build_with_registry(&tools).await?;
 //!
 //! // Register both in a registry
 //! let mut registry = AgentRegistry::new();
@@ -37,37 +42,31 @@
 //! registry.register("analyst2", agent2);
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use mofa_kernel::agent::components::tool::{
-    DynTool, LLMTool, Tool, ToolExt, ToolInput, ToolMetadata, ToolResult,
-};
-use mofa_kernel::agent::context::AgentContext;
+use mofa_kernel::agent::components::tool::{DynTool, Tool, ToolExt, ToolRegistry};
 use mofa_kernel::agent::error::{AgentError, AgentResult};
 use mofa_kernel::agent::types::LLMProvider;
 
 use crate::agent::executor::{AgentExecutor, AgentExecutorConfig};
 
 // ============================================================================
-// ============================================================================
 // AgentBuilder
 // ============================================================================
 
+// ToolRegistry has a generic execute method, so erase only its lookup operation.
+type ToolLookup<'a> = dyn Fn(&str) -> Option<Arc<dyn DynTool>> + Send + Sync + 'a;
+
 /// Fluent builder for constructing [`AgentExecutor`] instances.
 ///
-/// Validates that all required components are present at [`build`](AgentBuilder::build)
-/// time and returns a descriptive error if mandatory fields are missing.
-///
-/// # Required fields
-/// - `llm`: an [`Arc<dyn LLMProvider>`] must be supplied via [`.llm()`](AgentBuilder::llm).
-///
-/// # Optional fields
-/// All other fields have sensible defaults (see individual methods).
+/// Supply an [`LLMProvider`] via [`llm`](Self::llm). If the builder or its
+/// [`AgentProfile`] requests tools by name, supply a shared registry via
+/// [`tool_registry`](Self::tool_registry) or borrow one with
+/// [`build_with_registry`](Self::build_with_registry).
 pub struct AgentBuilder {
     /// Agent display name
     pub(crate) name: String,
@@ -79,6 +78,10 @@ pub struct AgentBuilder {
     llm: Option<Arc<dyn LLMProvider>>,
     /// Tools to register on the executor (dynamic tool objects)
     tools: Vec<Arc<dyn DynTool>>,
+    /// Names to look up at build time, in declaration order.
+    tool_names: Vec<String>,
+    /// Lookup backed by a shared registry, if supplied.
+    tool_lookup: Option<Box<ToolLookup<'static>>>,
     /// Executor configuration (model, temperature, iterations, …)
     pub(crate) config: AgentExecutorConfig,
     /// Workspace directory for sessions and context files.
@@ -101,6 +104,8 @@ impl AgentBuilder {
             system_prompt: None,
             llm: None,
             tools: Vec::new(),
+            tool_names: Vec::new(),
+            tool_lookup: None,
             config: AgentExecutorConfig::default(),
             workspace: None,
         }
@@ -136,12 +141,35 @@ impl AgentBuilder {
 
     /// Register a tool on the resulting executor.
     ///
-    /// Can be called multiple times to register several tools.
+    /// Explicit tools are registered after named tools. If names overlap,
+    /// the last explicit tool wins, regardless of builder call order.
     pub fn with_tool<T>(mut self, tool: T) -> Self
     where
         T: Tool<serde_json::Value, serde_json::Value> + Send + Sync + 'static,
     {
         self.tools.push(tool.into_dynamic());
+        self
+    }
+
+    /// Append a tool name to resolve at build time. See [`tool_names`](Self::tool_names).
+    pub fn tool_name(mut self, name: impl Into<String>) -> Self {
+        self.tool_names.push(name.into());
+        self
+    }
+
+    /// Append tool names to resolve in the registry at build time.
+    ///
+    /// Each distinct name is looked up once, in declaration order. Every name
+    /// must resolve, even if [`with_tool`](Self::with_tool) overrides it.
+    pub fn tool_names(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.tool_names.extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    /// Set the shared registry used by [`build`](Self::build) for named tools.
+    /// Only the requested tools are registered on the executor.
+    pub fn tool_registry<R: ToolRegistry + ?Sized + 'static>(mut self, registry: Arc<R>) -> Self {
+        self.tool_lookup = Some(Box::new(move |name| registry.get(name)));
         self
     }
 
@@ -181,9 +209,54 @@ impl AgentBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`AgentError::ConfigError`] if no LLM provider was supplied.
+    /// Returns [`AgentError::ConfigError`] if the LLM provider is missing or
+    /// named tools cannot be resolved. No registry is needed without names.
     /// Returns [`AgentError::IoError`] if the workspace directory cannot be created.
     pub async fn build(self) -> AgentResult<AgentExecutor> {
+        self.build_inner(None).await
+    }
+
+    /// Build using a borrowed registry in place of any shared registry.
+    ///
+    /// The executor keeps the resolved tools and does not borrow the registry.
+    /// Errors are the same as for [`build`](Self::build).
+    pub async fn build_with_registry<R: ToolRegistry + ?Sized>(
+        self,
+        registry: &R,
+    ) -> AgentResult<AgentExecutor> {
+        self.build_inner(Some(&|name| registry.get(name))).await
+    }
+
+    fn resolve_tools(&self, lookup: Option<&ToolLookup<'_>>) -> AgentResult<Vec<Arc<dyn DynTool>>> {
+        let mut seen = HashSet::new();
+        let mut resolved = Vec::new();
+        let mut missing = Vec::new();
+        for name in &self.tool_names {
+            if !seen.insert(name) {
+                continue;
+            }
+            match lookup.and_then(|get| get(name)) {
+                Some(tool) => resolved.push(tool),
+                None => missing.push(name.as_str()),
+            }
+        }
+
+        if !missing.is_empty() {
+            let reason = if lookup.is_some() {
+                "Unknown tools"
+            } else {
+                "No tool registry supplied for named tools"
+            };
+            return Err(AgentError::ConfigError(format!(
+                "{reason}: {}",
+                missing.join(", ")
+            )));
+        }
+        Ok(resolved)
+    }
+
+    async fn build_inner(self, lookup: Option<&ToolLookup<'_>>) -> AgentResult<AgentExecutor> {
+        let resolved = self.resolve_tools(lookup.or(self.tool_lookup.as_deref()))?;
         let llm = self.llm.ok_or_else(|| {
             AgentError::ConfigError(
                 "AgentBuilder requires an LLM provider; call .llm() before .build()".to_string(),
@@ -203,7 +276,7 @@ impl AgentBuilder {
             AgentError::IoError(format!("Failed to create workspace directory: {}", e))
         })?;
 
-        let mut executor = AgentExecutor::with_config(llm, &workspace, self.config).await?;
+        let executor = AgentExecutor::with_config(llm, &workspace, self.config).await?;
 
         // Inject inline system prompt if provided so the agent works without
         // any workspace bootstrap files.
@@ -211,7 +284,7 @@ impl AgentBuilder {
             executor.context().write().await.set_inline_prompt(prompt);
         }
 
-        for tool in self.tools {
+        for tool in resolved.into_iter().chain(self.tools) {
             executor.register_tool(tool).await?;
         }
 
@@ -225,9 +298,9 @@ impl AgentBuilder {
 
 /// TOML/YAML-serializable static configuration for an agent.
 ///
-/// An `AgentProfile` captures everything needed to describe an agent except
-/// the runtime LLM provider and workspace path.  It can be stored in a file,
-/// version-controlled, and loaded at startup to drive [`AgentBuilder`].
+/// Load a profile at startup and use [`to_builder`](Self::to_builder) to supply
+/// the runtime LLM provider, an optional workspace, and a [`ToolRegistry`] when
+/// the profile names tools.
 ///
 /// # File format
 ///
@@ -236,7 +309,7 @@ impl AgentBuilder {
 /// name = "analyst"
 /// system_prompt = "You are a financial analyst."
 /// model = "gpt-4o"
-/// tool_names = ["http", "file_read"]
+/// tool_names = ["http_request", "file_read"]
 /// max_iterations = 5
 /// temperature = 0.3
 /// max_tokens = 2048
@@ -248,7 +321,7 @@ impl AgentBuilder {
 /// system_prompt: "You are a research assistant."
 /// model: gpt-4o-mini
 /// tool_names:
-///   - http
+///   - http_request
 ///   - file_read
 /// max_iterations: 8
 /// ```
@@ -262,7 +335,7 @@ pub struct AgentProfile {
     pub system_prompt: Option<String>,
     /// LLM model identifier (e.g. `"gpt-4o"`)
     pub model: Option<String>,
-    /// Names of tools to register (resolved by the caller against a tool registry)
+    /// Tools to resolve at build time. Omit or leave empty to build without a registry.
     #[serde(default)]
     pub tool_names: Vec<String>,
     /// Maximum tool-call iterations per message
@@ -307,10 +380,13 @@ impl AgentProfile {
 
     /// Convert this profile to an [`AgentBuilder`].
     ///
-    /// The LLM provider (and optionally the workspace) must still be supplied
-    /// on the returned builder before calling `.build()`.
+    /// Set [`AgentBuilder::llm`] on the returned builder. For non-empty
+    /// [`tool_names`](Self::tool_names), use [`AgentBuilder::build_with_registry`]
+    /// or set [`AgentBuilder::tool_registry`] before calling [`AgentBuilder::build`].
     pub fn to_builder(&self) -> AgentBuilder {
-        let mut builder = AgentBuilder::new().name(&self.name);
+        let mut builder = AgentBuilder::new()
+            .name(&self.name)
+            .tool_names(&self.tool_names);
 
         if let Some(ref desc) = self.description {
             builder = builder.description(desc);
@@ -407,6 +483,26 @@ impl AgentRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::{
+        ChatCompletionRequest, ChatCompletionResponse, ClosureTool, EchoTool, JsonParseTool,
+        SimpleToolRegistry, ToolResult, as_tool,
+    };
+
+    struct MockProvider;
+
+    #[async_trait::async_trait]
+    impl LLMProvider for MockProvider {
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatCompletionRequest,
+        ) -> AgentResult<ChatCompletionResponse> {
+            panic!("building an agent should not call the LLM")
+        }
+    }
 
     #[test]
     fn test_agent_profile_from_toml() {
@@ -453,13 +549,14 @@ max_iterations: 8
             description: None,
             system_prompt: Some("You write Rust.".to_string()),
             model: Some("gpt-4o".to_string()),
-            tool_names: vec![],
+            tool_names: vec!["echo".to_string(), "json_parse".to_string()],
             max_iterations: Some(3),
             temperature: Some(0.1),
             max_tokens: None,
         };
         let builder = profile.to_builder();
         assert_eq!(builder.name, "coder");
+        assert_eq!(builder.tool_names, profile.tool_names);
         assert_eq!(builder.system_prompt.as_deref(), Some("You write Rust."));
         assert_eq!(builder.config.default_model.as_deref(), Some("gpt-4o"));
         assert_eq!(builder.config.max_iterations, 3);
@@ -509,6 +606,130 @@ max_iterations: 8
                 e
             );
         }
+    }
+
+    #[tokio::test]
+    async fn toml_profile_selects_tools_from_borrowed_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = AgentProfile::from_toml("name = 'coder'\ntool_names = ['echo']").unwrap();
+        let mut registry = SimpleToolRegistry::new();
+        let echo = EchoTool.into_dynamic();
+        registry.register(echo.clone()).unwrap();
+        registry.register(as_tool(JsonParseTool)).unwrap();
+
+        let agent = profile
+            .to_builder()
+            .llm(Arc::new(MockProvider))
+            .workspace(dir.path())
+            .build_with_registry(&registry)
+            .await
+            .unwrap();
+
+        let tools = agent.tools().read().await;
+        assert_eq!(tools.list_names(), ["echo"]);
+        assert!(Arc::ptr_eq(&tools.get("echo").unwrap(), &echo));
+    }
+
+    #[tokio::test]
+    async fn yaml_profile_resolves_tools_from_shared_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = AgentProfile::from_yaml("name: analyst\ntool_names: [json_parse]").unwrap();
+        let mut registry = crate::agent::tools::ToolRegistry::new();
+        registry.register(as_tool(JsonParseTool)).unwrap();
+        registry.register(EchoTool.into_dynamic()).unwrap();
+
+        let agent = profile
+            .to_builder()
+            .llm(Arc::new(MockProvider))
+            .workspace(dir.path())
+            .tool_registry(Arc::new(registry))
+            .tool_name("echo")
+            .build()
+            .await
+            .unwrap();
+
+        let mut names = agent.tools().read().await.list_names();
+        names.sort();
+        assert_eq!(names, ["echo", "json_parse"]);
+    }
+
+    #[tokio::test]
+    async fn empty_profile_tools_need_no_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = AgentProfile::from_toml("name = 'minimal'").unwrap();
+        let agent = profile
+            .to_builder()
+            .llm(Arc::new(MockProvider))
+            .workspace(dir.path())
+            .build()
+            .await
+            .unwrap();
+
+        assert!(agent.tools().read().await.list_names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_registry_lists_distinct_names_before_creating_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("missing-registry");
+        let result = AgentBuilder::new()
+            .llm(Arc::new(MockProvider))
+            .workspace(&workspace)
+            .tool_names(["json_parse", "echo", "json_parse"])
+            .with_tool(EchoTool)
+            .build()
+            .await;
+
+        let Err(AgentError::ConfigError(message)) = result else {
+            panic!("expected a configuration error for the missing registry");
+        };
+        assert!(message.contains("registry"));
+        assert!(message.ends_with("json_parse, echo"));
+        assert!(!workspace.exists());
+    }
+
+    #[tokio::test]
+    async fn unknown_tools_are_reported_together_before_creating_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("unknown-tools");
+        let mut registry = SimpleToolRegistry::new();
+        registry.register(EchoTool.into_dynamic()).unwrap();
+        let result = AgentBuilder::new()
+            .llm(Arc::new(MockProvider))
+            .workspace(&workspace)
+            .tool_names(["missing_b", "echo", "missing_a", "missing_b"])
+            .build_with_registry(&registry)
+            .await;
+
+        let Err(AgentError::ConfigError(message)) = result else {
+            panic!("expected a configuration error for unknown tools");
+        };
+        assert!(message.ends_with("missing_b, missing_a"));
+        assert!(!message.contains("echo"));
+        assert!(!workspace.exists());
+    }
+
+    #[tokio::test]
+    async fn explicit_tools_override_repeated_names_in_borrowed_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = SimpleToolRegistry::new();
+        registry.register(EchoTool.into_dynamic()).unwrap();
+        let agent = AgentBuilder::new()
+            .llm(Arc::new(MockProvider))
+            .workspace(dir.path())
+            .with_tool(ClosureTool::new("echo", "explicit echo", |_| {
+                ToolResult::success_text("explicit")
+            }))
+            .tool_name("echo")
+            .tool_names(["echo"])
+            .tool_registry(Arc::new(SimpleToolRegistry::new()))
+            .build_with_registry(&registry)
+            .await
+            .unwrap();
+
+        let tools = agent.tools().read().await;
+        assert_eq!(tools.list_names(), ["echo"]);
+        assert_eq!(tools.get("echo").unwrap().description(), "explicit echo");
     }
 
     #[tokio::test]
