@@ -39,9 +39,15 @@ config.workspace = true
 regex.workspace = true
 chrono.workspace = true
 cron.workspace = true
+dashmap.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+reqwest = { workspace = true, features = ["json"] }
+tokio = { workspace = true, features = ["full"] }
+
 
 [features]
 monitoring = ["dep:mofa-monitoring"]
