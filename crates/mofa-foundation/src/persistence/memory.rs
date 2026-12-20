@@ -221,6 +221,23 @@ impl MessageStore for InMemoryStore {
     }
 }
 
+fn matches_api_call_filter(call: &LLMApiCall, filter: &QueryFilter) -> bool {
+    filter.user_id.is_none_or(|id| call.user_id == id)
+        && filter
+            .session_id
+            .is_none_or(|id| call.chat_session_id == id)
+        && filter.agent_id.is_none_or(|id| call.agent_id == id)
+        && filter
+            .start_time
+            .is_none_or(|start| call.create_time >= start)
+        && filter.end_time.is_none_or(|end| call.create_time <= end)
+        && filter.status.is_none_or(|status| call.status == status)
+        && filter
+            .model_name
+            .as_deref()
+            .is_none_or(|model| call.model_name == model)
+}
+
 #[async_trait]
 impl ApiCallStore for InMemoryStore {
     async fn save_api_call(&self, call: &LLMApiCall) -> PersistenceResult<()> {
@@ -239,62 +256,7 @@ impl ApiCallStore for InMemoryStore {
 
         let mut result: Vec<LLMApiCall> = api_calls
             .values()
-            .filter(|call| {
-                // 用户过滤
-                // User filtering
-                if let Some(user_id) = filter.user_id
-                    && call.user_id != user_id
-                {
-                    return false;
-                }
-
-                // 会话过滤
-                // Session filtering
-                if let Some(session_id) = filter.session_id
-                    && call.chat_session_id != session_id
-                {
-                    return false;
-                }
-
-                // Agent 过滤
-                // Agent filtering
-                if let Some(agent_id) = filter.agent_id
-                    && call.agent_id != agent_id
-                {
-                    return false;
-                }
-
-                // 时间范围过滤
-                // Time range filtering
-                if let Some(start) = filter.start_time
-                    && call.create_time < start
-                {
-                    return false;
-                }
-                if let Some(end) = filter.end_time
-                    && call.create_time > end
-                {
-                    return false;
-                }
-
-                // 状态过滤
-                // Status filtering
-                if let Some(status) = filter.status
-                    && call.status != status
-                {
-                    return false;
-                }
-
-                // 模型过滤
-                // Model filtering
-                if let Some(ref model) = filter.model_name
-                    && &call.model_name != model
-                {
-                    return false;
-                }
-
-                true
-            })
+            .filter(|call| matches_api_call_filter(call, filter))
             .cloned()
             .collect();
 
@@ -311,7 +273,11 @@ impl ApiCallStore for InMemoryStore {
     }
 
     async fn get_statistics(&self, filter: &QueryFilter) -> PersistenceResult<UsageStatistics> {
-        let calls = self.query_api_calls(filter).await?;
+        let api_calls = self.api_calls.read().await;
+        let calls: Vec<&LLMApiCall> = api_calls
+            .values()
+            .filter(|call| matches_api_call_filter(call, filter))
+            .collect();
 
         let total_calls = calls.len() as i64;
         let success_count = calls
@@ -334,11 +300,14 @@ impl ApiCallStore for InMemoryStore {
         };
 
         let avg_latency_ms: Option<f64> = {
-            let latencies: Vec<i32> = calls.iter().filter_map(|c| c.latency_ms).collect();
+            let latencies: Vec<i64> = calls
+                .iter()
+                .filter_map(|c| c.latency_ms.map(i64::from))
+                .collect();
             if latencies.is_empty() {
                 None
             } else {
-                Some(latencies.iter().sum::<i32>() as f64 / latencies.len() as f64)
+                Some(latencies.iter().sum::<i64>() as f64 / latencies.len() as f64)
             }
         };
 
@@ -953,6 +922,46 @@ mod tests {
             .await
             .expect("delete session messages should work");
         assert_eq!(removed, 0);
+    }
+
+    #[tokio::test]
+    async fn in_memory_statistics_include_all_matching_calls() {
+        let store = InMemoryStore::new();
+        let (session_id, agent_id, user_id, tenant_id) = ids();
+        let other_session_id = Uuid::now_v7();
+        let request_time = chrono::Utc::now();
+        let response_time = request_time + chrono::Duration::milliseconds(200);
+
+        for (session, count) in [(session_id, 101), (other_session_id, 1)] {
+            for _ in 0..count {
+                let call = LLMApiCall::success(
+                    session,
+                    agent_id,
+                    user_id,
+                    tenant_id,
+                    Uuid::nil(),
+                    Uuid::nil(),
+                    "test-model",
+                    2,
+                    3,
+                    request_time,
+                    response_time,
+                );
+                store.save_api_call(&call).await.unwrap();
+            }
+        }
+
+        let filter = QueryFilter::new().session(session_id);
+        let paginated = filter.clone().paginate(3, 2);
+        assert_eq!(store.query_api_calls(&filter).await.unwrap().len(), 100);
+        assert_eq!(store.query_api_calls(&paginated).await.unwrap().len(), 2);
+
+        for filter in [filter, paginated] {
+            let statistics = store.get_statistics(&filter).await.unwrap();
+            assert_eq!(statistics.total_calls, 101);
+            assert_eq!(statistics.total_tokens, 505);
+            assert_eq!(statistics.avg_latency_ms, Some(200.0));
+        }
     }
 
     #[tokio::test]
