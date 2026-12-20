@@ -187,8 +187,9 @@ impl ToolParameter {
         // 检查字符串长度
         // Check string length
         if let serde_json::Value::String(s) = value {
+            let char_count = s.chars().count();
             if let Some(min) = self.min_length
-                && s.len() < min
+                && char_count < min
             {
                 return Err(RhaiError::ValidationError(format!(
                     "Parameter '{}' length must be >= {}",
@@ -196,7 +197,7 @@ impl ToolParameter {
                 )));
             }
             if let Some(max) = self.max_length
-                && s.len() > max
+                && char_count > max
             {
                 return Err(RhaiError::ValidationError(format!(
                     "Parameter '{}' length must be <= {}",
@@ -899,6 +900,19 @@ mod tests {
         // 错误类型
         // Invalid type
         assert!(param.validate(&serde_json::json!("not a number")).is_err());
+    }
+
+    #[test]
+    fn test_string_length_counts_characters() {
+        let param = ToolParameter {
+            min_length: Some(2),
+            max_length: Some(3),
+            ..ToolParameter::new("name", ParameterType::String)
+        };
+
+        assert!(param.validate(&serde_json::json!("你好")).is_ok());
+        assert!(param.validate(&serde_json::json!("café")).is_err());
+        assert!(param.validate(&serde_json::json!("é")).is_err());
     }
 
     #[tokio::test]
