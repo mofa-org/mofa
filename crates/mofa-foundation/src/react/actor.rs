@@ -4,7 +4,7 @@
 //! 基于 ractor 的 ReAct Agent Actor 实现
 //! ReAct Agent Actor implementation based on ractor
 
-use super::core::{ReActAgent, ReActConfig, ReActResult, ReActStep, ReActTool};
+use super::core::{CancelSignal, ReActAgent, ReActConfig, ReActResult, ReActStep, ReActTool};
 use crate::llm::{LLMAgent, LLMError, LLMResult};
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use std::fmt;
@@ -42,6 +42,9 @@ pub enum ReActMessage {
     /// 停止 Actor
     /// Stop the Actor
     Stop,
+    /// Internal completion notification from spawned task execution
+    #[doc(hidden)]
+    TaskFinished { task_id: String, success: bool },
 }
 
 impl fmt::Debug for ReActMessage {
@@ -59,6 +62,11 @@ impl fmt::Debug for ReActMessage {
             Self::GetStatus { .. } => f.debug_struct("GetStatus").finish(),
             Self::CancelTask => f.debug_struct("CancelTask").finish(),
             Self::Stop => f.debug_struct("Stop").finish(),
+            Self::TaskFinished { task_id, success } => f
+                .debug_struct("TaskFinished")
+                .field("task_id", task_id)
+                .field("success", success)
+                .finish(),
         }
     }
 }
@@ -89,7 +97,7 @@ pub struct ReActActorStatus {
 pub struct ReActActorState {
     /// ReAct Agent 实例
     /// ReAct Agent instance
-    agent: Option<ReActAgent>,
+    agent: Option<Arc<ReActAgent>>,
     /// LLM Agent (用于延迟初始化)
     /// LLM Agent (for lazy initialization)
     llm: Option<Arc<LLMAgent>>,
@@ -108,10 +116,9 @@ pub struct ReActActorState {
     /// 当前任务 ID
     /// ID of the current task
     current_task_id: Option<String>,
-    /// 取消标志
-    /// Cancellation flag
-    #[allow(dead_code)]
-    cancelled: bool,
+    /// 协作式取消信号
+    /// Cooperative cancellation signal
+    cancel_signal: CancelSignal,
 }
 
 impl ReActActorState {
@@ -124,20 +131,20 @@ impl ReActActorState {
             is_running: false,
             completed_tasks: 0,
             current_task_id: None,
-            cancelled: false,
+            cancel_signal: CancelSignal::new(),
         }
     }
 
     /// 确保 Agent 已初始化
     /// Ensure the Agent is initialized
-    async fn ensure_agent(&mut self) -> LLMResult<&ReActAgent> {
+    async fn ensure_agent(&mut self) -> LLMResult<Arc<ReActAgent>> {
         if self.agent.is_none() {
             let llm = self
                 .llm
                 .take()
                 .ok_or_else(|| LLMError::ConfigError("LLM already consumed".to_string()))?;
 
-            let agent = ReActAgent::new(llm, self.config.clone());
+            let agent = Arc::new(ReActAgent::new(llm, self.config.clone()));
 
             // 注册待注册的工具
             // Register tools pending registration
@@ -150,6 +157,7 @@ impl ReActActorState {
 
         self.agent
             .as_ref()
+            .map(Arc::clone)
             .ok_or_else(|| LLMError::Other("Agent not initialized".to_string()))
     }
 }
@@ -202,6 +210,45 @@ impl Actor for ReActActor {
     }
 }
 
+async fn spawn_execution(
+    myself: ActorRef<ReActMessage>,
+    state: &mut ReActActorState,
+    task: String,
+    step_tx: Option<mpsc::Sender<ReActStep>>,
+    reply: oneshot::Sender<LLMResult<ReActResult>>,
+) {
+    if state.is_running {
+        let _ = reply.send(Err(LLMError::Other(
+            "Agent is already running a task".to_string(),
+        )));
+        return;
+    }
+
+    let agent = match state.ensure_agent().await {
+        Ok(agent) => agent,
+        Err(e) => {
+            let _ = reply.send(Err(e));
+            return;
+        }
+    };
+
+    state.is_running = true;
+    state.cancel_signal.reset();
+    let task_id = uuid::Uuid::now_v7().to_string();
+    state.current_task_id = Some(task_id.clone());
+    let cancel = state.cancel_signal.clone();
+
+    tokio::spawn(async move {
+        let result = match step_tx {
+            Some(tx) => agent.run_streaming_cancellable(&task, tx, &cancel).await,
+            None => agent.run_cancellable(&task, &cancel).await,
+        };
+        let success = result.as_ref().is_ok_and(|r| r.success);
+        let _ = reply.send(result);
+        let _ = myself.send_message(ReActMessage::TaskFinished { task_id, success });
+    });
+}
+
 /// 处理消息的异步函数
 /// Async function to handle messages
 async fn handle_message(
@@ -211,30 +258,7 @@ async fn handle_message(
 ) -> Result<(), ActorProcessingErr> {
     match message {
         ReActMessage::RunTask { task, reply } => {
-            if state.is_running {
-                let _ = reply.send(Err(LLMError::Other(
-                    "Agent is already running a task".to_string(),
-                )));
-                return Ok(());
-            }
-
-            state.is_running = true;
-            state.cancelled = false;
-            state.current_task_id = Some(uuid::Uuid::now_v7().to_string());
-
-            let result = match state.ensure_agent().await {
-                Ok(agent) => agent.run(&task).await,
-                Err(e) => Err(e),
-            };
-
-            state.is_running = false;
-            state.current_task_id = None;
-
-            if result.is_ok() {
-                state.completed_tasks += 1;
-            }
-
-            let _ = reply.send(result);
+            spawn_execution(myself, state, task, None, reply).await;
         }
 
         ReActMessage::RunTaskStreaming {
@@ -242,37 +266,7 @@ async fn handle_message(
             step_tx,
             reply,
         } => {
-            if state.is_running {
-                let _ = reply.send(Err(LLMError::Other(
-                    "Agent is already running a task".to_string(),
-                )));
-                return Ok(());
-            }
-
-            state.is_running = true;
-            state.cancelled = false;
-            let task_id = uuid::Uuid::now_v7().to_string();
-            state.current_task_id = Some(task_id.clone());
-
-            // 执行带步骤回调的任务
-            // Execute task with step callbacks
-            let result = match state.ensure_agent().await {
-                Ok(agent) => {
-                    // 使用流式方法运行任务 — 步骤在产生时实时发送
-                    // Use streaming method — steps are sent as they are produced
-                    agent.run_streaming(&task, step_tx).await
-                }
-                Err(e) => Err(e),
-            };
-
-            state.is_running = false;
-            state.current_task_id = None;
-
-            if result.is_ok() {
-                state.completed_tasks += 1;
-            }
-
-            let _ = reply.send(result);
+            spawn_execution(myself, state, task, Some(step_tx), reply).await;
         }
 
         ReActMessage::RegisterTool { tool } => {
@@ -302,11 +296,22 @@ async fn handle_message(
         }
 
         ReActMessage::CancelTask => {
-            state.cancelled = true;
+            state.cancel_signal.cancel();
         }
 
         ReActMessage::Stop => {
+            state.cancel_signal.cancel();
             myself.stop(Some("Stop requested".to_string()));
+        }
+
+        ReActMessage::TaskFinished { task_id, success } => {
+            if state.current_task_id.as_deref() == Some(task_id.as_str()) {
+                state.is_running = false;
+                state.current_task_id = None;
+                if success {
+                    state.completed_tasks += 1;
+                }
+            }
         }
     }
 
@@ -632,4 +637,134 @@ pub struct AutoAgentResult {
     /// 耗时 (毫秒)
     /// Duration (milliseconds)
     pub duration_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::agent::LLMAgentConfig;
+    use crate::llm::provider::LLMProvider;
+    use crate::llm::types::{ChatCompletionRequest, ChatCompletionResponse, ChatMessage, Choice};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct ControllableMockProvider {
+        slow_mode: Arc<AtomicBool>,
+        started: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl LLMProvider for ControllableMockProvider {
+        fn name(&self) -> &str {
+            "mock-react"
+        }
+
+        fn default_model(&self) -> &str {
+            "mock-model"
+        }
+
+        fn supported_models(&self) -> Vec<&str> {
+            vec!["mock-model"]
+        }
+
+        async fn chat(&self, _request: ChatCompletionRequest) -> LLMResult<ChatCompletionResponse> {
+            self.started.notify_one();
+            if self.slow_mode.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            Ok(ChatCompletionResponse {
+                id: "resp-1".to_string(),
+                object: "chat.completion".to_string(),
+                created: 1,
+                model: "mock-model".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant("Final Answer: done"),
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                usage: None,
+                system_fingerprint: None,
+            })
+        }
+    }
+
+    fn make_test_llm(slow_mode: Arc<AtomicBool>, started: Arc<Notify>) -> Arc<LLMAgent> {
+        let provider = Arc::new(ControllableMockProvider { slow_mode, started });
+        Arc::new(LLMAgent::new(LLMAgentConfig::default(), provider))
+    }
+
+    #[tokio::test]
+    async fn cancel_task_interrupts_in_flight_run_task_and_resets_for_next() {
+        let slow_mode = Arc::new(AtomicBool::new(true));
+        let started = Arc::new(Notify::new());
+        let llm = make_test_llm(Arc::clone(&slow_mode), Arc::clone(&started));
+
+        let (actor_ref, handle) =
+            spawn_react_actor("test-cancel-run", llm, ReActConfig::default(), vec![])
+                .await
+                .unwrap();
+        let actor_ref = Arc::new(actor_ref);
+
+        let runner_ref = Arc::clone(&actor_ref);
+        let task_handle = tokio::spawn(async move { runner_ref.run_task("slow task").await });
+
+        started.notified().await;
+        let status_during = actor_ref.get_status().await.unwrap();
+        assert!(status_during.is_running);
+
+        actor_ref.cancel_task().unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(1), task_handle)
+            .await
+            .expect("cancelled task should finish promptly")
+            .unwrap()
+            .unwrap();
+        assert!(!res.success);
+        assert_eq!(res.error.as_deref(), Some("Task cancelled"));
+
+        // Allow TaskFinished to settle, then verify a subsequent task runs cleanly.
+        tokio::task::yield_now().await;
+        slow_mode.store(false, Ordering::Release);
+        let next_res = actor_ref.run_task("fast task").await.unwrap();
+        assert!(next_res.success);
+        assert_eq!(next_res.answer, "done");
+
+        let status_after = actor_ref.get_status().await.unwrap();
+        assert!(!status_after.is_running);
+        assert_eq!(status_after.completed_tasks, 1);
+
+        actor_ref.stop().unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn cancel_task_interrupts_in_flight_run_task_streaming() {
+        let slow_mode = Arc::new(AtomicBool::new(true));
+        let started = Arc::new(Notify::new());
+        let llm = make_test_llm(Arc::clone(&slow_mode), Arc::clone(&started));
+
+        let (actor_ref, handle) =
+            spawn_react_actor("test-cancel-stream", llm, ReActConfig::default(), vec![])
+                .await
+                .unwrap();
+
+        let (_step_rx, result_rx) = actor_ref.run_task_streaming("slow stream").await.unwrap();
+
+        started.notified().await;
+        actor_ref.cancel_task().unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(1), result_rx)
+            .await
+            .expect("cancelled streaming task should finish promptly")
+            .unwrap()
+            .unwrap();
+        assert!(!res.success);
+        assert_eq!(res.error.as_deref(), Some("Task cancelled"));
+
+        actor_ref.stop().unwrap();
+        let _ = handle.await;
+    }
 }
