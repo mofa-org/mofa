@@ -374,17 +374,20 @@ impl ScriptToolDefinition {
         for param in &self.parameters {
             let mut prop = serde_json::Map::new();
 
+            // JSON Schema has no "any" type: a property without "type" accepts any value.
             let type_str = match param.param_type {
-                ParameterType::String => "string",
-                ParameterType::Integer => "integer",
-                ParameterType::Float => "number",
-                ParameterType::Boolean => "boolean",
-                ParameterType::Array => "array",
-                ParameterType::Object => "object",
-                ParameterType::Any => "any",
+                ParameterType::String => Some("string"),
+                ParameterType::Integer => Some("integer"),
+                ParameterType::Float => Some("number"),
+                ParameterType::Boolean => Some("boolean"),
+                ParameterType::Array => Some("array"),
+                ParameterType::Object => Some("object"),
+                ParameterType::Any => None,
             };
 
-            prop.insert("type".to_string(), serde_json::json!(type_str));
+            if let Some(type_str) = type_str {
+                prop.insert("type".to_string(), serde_json::json!(type_str));
+            }
 
             if !param.description.is_empty() {
                 prop.insert(
@@ -961,6 +964,22 @@ mod tests {
         assert_eq!(schema["type"], "object");
         assert!(schema["properties"]["query"].is_object());
         assert_eq!(schema["required"], serde_json::json!(["query"]));
+    }
+
+    #[test]
+    fn test_json_schema_any_parameter_has_no_type() {
+        let tool = ToolBuilder::new("echo", "Echo")
+            .param(
+                ToolParameter::new("payload", ParameterType::Any)
+                    .with_description("Any JSON value"),
+            )
+            .script("")
+            .build();
+
+        let payload = &tool.to_json_schema()["properties"]["payload"];
+
+        assert!(payload.get("type").is_none());
+        assert_eq!(payload["description"], "Any JSON value");
     }
 
     #[test]
