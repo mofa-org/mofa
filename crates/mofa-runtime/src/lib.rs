@@ -28,6 +28,7 @@ pub mod rag;
 pub mod retry;
 pub mod runner;
 pub mod security;
+pub mod swarm;
 
 // Native dataflow module
 pub mod native_dataflow;
