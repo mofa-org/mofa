@@ -12,7 +12,8 @@ use mofa_kernel::agent::error::{AgentError, AgentResult};
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation};
 use rmcp::service::{RoleClient, RunningService};
-use rmcp::transport::TokioChildProcess;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::process::Command;
@@ -154,13 +155,37 @@ impl McpClient for McpClientManager {
                     ))
                 })?
             }
-            McpTransportConfig::Http { url: _ } => {
-                // HTTP/SSE transport requires the `transport-streamable-http-client-reqwest` feature
-                // which is not included by default. For now, return an error.
-                // HTTP/SSE 传输需要 `transport-streamable-http-client-reqwest` 特性，目前尚未默认包含。
-                return Err(AgentError::ConfigError(
-                    "HTTP transport is not yet supported. Use Stdio transport instead.".to_string(),
-                ));
+            McpTransportConfig::Http { url, auth_token } => {
+                // Streamable HTTP transport for remote MCP servers.
+                // `auth_header` takes the bare token; rmcp sends it as
+                // `Authorization: Bearer <token>`.
+                let mut transport_config =
+                    StreamableHttpClientTransportConfig::with_uri(url.clone());
+                if let Some(token) = auth_token {
+                    transport_config = transport_config.auth_header(token.clone());
+                }
+                let transport = StreamableHttpClientTransport::from_config(transport_config);
+
+                let client_info = ClientInfo {
+                    meta: None,
+                    protocol_version: Default::default(),
+                    capabilities: ClientCapabilities::default(),
+                    client_info: Implementation {
+                        name: "mofa-agent".to_string(),
+                        version: "0.1.0".to_string(),
+                        title: None,
+                        description: None,
+                        icons: None,
+                        website_url: None,
+                    },
+                };
+
+                client_info.serve(transport).await.map_err(|e| {
+                    AgentError::InitializationFailed(format!(
+                        "Failed to initialize MCP session with '{}': {}",
+                        server_name, e
+                    ))
+                })?
             }
             _ => {
                 return Err(AgentError::ConfigError(format!(
