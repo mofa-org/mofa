@@ -751,6 +751,7 @@ impl RuleEngine {
                 None
             };
 
+            let succeeded = result.success;
             final_result = Some(result.result.clone());
             execution_results.push(result);
 
@@ -769,8 +770,11 @@ impl RuleEngine {
 
             // Decide whether to continue based on match mode
             match group.match_mode {
-                RuleMatchMode::FirstMatch | RuleMatchMode::FirstSuccess => break,
-                RuleMatchMode::AllMatch | RuleMatchMode::AllMatchOrdered => continue,
+                RuleMatchMode::FirstMatch => break,
+                RuleMatchMode::FirstSuccess if succeeded => break,
+                RuleMatchMode::FirstSuccess
+                | RuleMatchMode::AllMatch
+                | RuleMatchMode::AllMatchOrdered => continue,
             }
         }
 
@@ -1116,6 +1120,41 @@ mod tests {
 
         assert!(result.any_matched);
         assert_eq!(result.final_result, Some(serde_json::json!("medium")));
+    }
+
+    #[tokio::test]
+    async fn test_rule_group_first_success_skips_failed_action() {
+        let engine = RuleEngine::new(ScriptEngineConfig::default()).unwrap();
+
+        let rules = vec![
+            RuleBuilder::new("rule_failing", "Failing Action")
+                .priority(RulePriority::High)
+                .condition("true")
+                .then_execute("throw \"boom\";")
+                .build(),
+            RuleBuilder::new("rule_ok", "Working Action")
+                .priority(RulePriority::Normal)
+                .condition("true")
+                .then_return(serde_json::json!("ok"))
+                .build(),
+        ];
+        engine.register_rules(rules).await.unwrap();
+
+        let group = RuleGroupDefinition::new("first_success", "First Success")
+            .with_match_mode(RuleMatchMode::FirstSuccess)
+            .with_rules(vec!["rule_failing", "rule_ok"]);
+        engine.register_group(group).await.unwrap();
+
+        let mut context = ScriptContext::new();
+        let result = engine
+            .execute_group("first_success", &mut context)
+            .await
+            .unwrap();
+
+        assert_eq!(result.execution_results.len(), 2);
+        assert!(!result.execution_results[0].success);
+        assert!(result.execution_results[1].success);
+        assert_eq!(result.final_result, Some(serde_json::json!("ok")));
     }
 
     #[tokio::test]
