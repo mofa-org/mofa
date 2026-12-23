@@ -294,25 +294,33 @@ impl ScriptWorkflowNode {
     /// 执行一次（不重试）
     /// Execute once (no retry)
     async fn execute_once(&self, context: &ScriptContext) -> RhaiResult<ScriptResult> {
+        // 如果有入口函数，调用函数
+        // If entry function exists, call function
+        if let Some(ref entry) = self.config.entry_function {
+            let input = context
+                .get_variable::<serde_json::Value>("input")
+                .unwrap_or(serde_json::Value::Null);
+
+            let result: serde_json::Value = if let Some(ref script_id) = self.cached_script_id {
+                self.engine
+                    .call_function(script_id, entry, vec![input], context)
+                    .await?
+            } else {
+                let source = self.get_script_source().await?;
+                let compiled = self
+                    .engine
+                    .compile(&self.config.id, &self.config.name, &source)?;
+                self.engine
+                    .call_compiled_function(&compiled, entry, vec![input], context)?
+            };
+
+            return Ok(ScriptResult::success(result, 0));
+        }
+
         // 使用缓存的脚本或直接执行
         // Use cached script or execute directly
         if let Some(ref script_id) = self.cached_script_id {
-            // 如果有入口函数，调用函数
-            // If entry function exists, call function
-            if let Some(ref entry) = self.config.entry_function {
-                let input = context
-                    .get_variable::<serde_json::Value>("input")
-                    .unwrap_or(serde_json::Value::Null);
-
-                let result: serde_json::Value = self
-                    .engine
-                    .call_function(script_id, entry, vec![input], context)
-                    .await?;
-
-                Ok(ScriptResult::success(result, 0))
-            } else {
-                self.engine.execute_compiled(script_id, context).await
-            }
+            self.engine.execute_compiled(script_id, context).await
         } else {
             let source = self.get_script_source().await?;
             self.engine.execute(&source, context).await
@@ -840,6 +848,29 @@ mod tests {
 
         assert!(result.success);
         assert_eq!(result.output, serde_json::json!(42));
+    }
+
+    #[tokio::test]
+    async fn test_entry_function_is_called_without_cache() {
+        let engine = Arc::new(RhaiScriptEngine::new(ScriptEngineConfig::default()).unwrap());
+
+        for enable_cache in [true, false] {
+            let mut config =
+                task_script("double", "Double", "fn run(input) { input * 2 }").with_entry("run");
+            config.enable_cache = enable_cache;
+
+            let node = ScriptWorkflowNode::new(config, engine.clone())
+                .await
+                .unwrap();
+            let result = node.execute(serde_json::json!(21)).await.unwrap();
+
+            assert!(result.success);
+            assert_eq!(
+                result.output,
+                serde_json::json!(42),
+                "enable_cache: {enable_cache}"
+            );
+        }
     }
 
     #[tokio::test]

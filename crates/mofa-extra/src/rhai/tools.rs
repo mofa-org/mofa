@@ -12,7 +12,7 @@
 //! - 工具执行沙箱
 //! - Tool execution sandboxing
 
-use super::engine::{RhaiScriptEngine, ScriptContext, ScriptEngineConfig};
+use super::engine::{RhaiScriptEngine, ScriptContext, ScriptEngineConfig, ScriptResult};
 use super::error::{RhaiError, RhaiResult};
 #[allow(unused_imports)]
 use rhai::{Dynamic, Engine, Map, Scope};
@@ -655,7 +655,21 @@ impl ScriptToolRegistry {
                 }
             }
         } else {
-            let script_result = self.engine.execute(&tool.script, &context).await?;
+            // 与缓存模式一致：脚本定义了入口函数时调用它，否则直接执行脚本
+            // Same as with the cache: call the entry function if it is defined, otherwise run the script
+            let script_result = match self.engine.compile(&script_id, &tool.name, &tool.script) {
+                Ok(compiled) if compiled.has_function(&tool.entry_function, 1) => self
+                    .engine
+                    .call_compiled_function(
+                        &compiled,
+                        &tool.entry_function,
+                        vec![serde_json::json!(params)],
+                        &context,
+                    )
+                    .map(|value| ScriptResult::success(value, 0))
+                    .unwrap_or_else(|e| ScriptResult::failure(e.to_string())),
+                _ => self.engine.execute(&tool.script, &context).await?,
+            };
             Ok(ToolExecutionResult {
                 tool_id: tool_id.to_string(),
                 success: script_result.success,
@@ -899,6 +913,51 @@ mod tests {
         // 错误类型
         // Invalid type
         assert!(param.validate(&serde_json::json!("not a number")).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_entry_function_is_called_without_cache() {
+        let registry = ScriptToolRegistry::new(ScriptEngineConfig::default()).unwrap();
+
+        let mut tool = ToolBuilder::new("divide", "Divide")
+            .int_param("a", true)
+            .int_param("b", true)
+            .script("fn execute(params) { params.a / params.b }")
+            .build();
+        tool.enable_cache = false;
+        registry.register(tool).await.unwrap();
+
+        let input = |b: i64| {
+            HashMap::from([
+                ("a".to_string(), serde_json::json!(10)),
+                ("b".to_string(), serde_json::json!(b)),
+            ])
+        };
+
+        let result = registry.execute("divide", input(2)).await.unwrap();
+        assert!(result.success);
+        assert_eq!(result.result, serde_json::json!(5));
+
+        let result = registry.execute("divide", input(0)).await.unwrap();
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("Division by zero"));
+    }
+
+    #[tokio::test]
+    async fn test_script_without_entry_function_runs_without_cache() {
+        let registry = ScriptToolRegistry::new(ScriptEngineConfig::default()).unwrap();
+
+        let mut tool = ToolBuilder::new("double", "Double")
+            .int_param("x", true)
+            .script("params.x * 2")
+            .build();
+        tool.enable_cache = false;
+        registry.register(tool).await.unwrap();
+
+        let input = HashMap::from([("x".to_string(), serde_json::json!(21))]);
+        let result = registry.execute("double", input).await.unwrap();
+        assert!(result.success);
+        assert_eq!(result.result, serde_json::json!(42));
     }
 
     #[tokio::test]
