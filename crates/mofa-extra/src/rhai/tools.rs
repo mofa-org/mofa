@@ -608,51 +608,45 @@ impl ScriptToolRegistry {
         let script_id = format!("tool_{}", tool_id);
 
         if tool.enable_cache {
-            // 尝试调用入口函数
-            // Attempt to call entry function
-            let input_value = serde_json::json!(params);
-            match self
+            // 脚本定义了入口函数时调用它，否则直接执行脚本
+            // Call the entry function if the script defines it, otherwise run the script directly
+            if self
                 .engine
-                .call_function::<serde_json::Value>(
-                    &script_id,
-                    &tool.entry_function,
-                    vec![input_value],
-                    &context,
-                )
+                .has_function(&script_id, &tool.entry_function, 1)
                 .await
             {
-                Ok(value) => Ok(ToolExecutionResult {
+                let input_value = serde_json::json!(params);
+                let (success, result, error) = match self
+                    .engine
+                    .call_function::<serde_json::Value>(
+                        &script_id,
+                        &tool.entry_function,
+                        vec![input_value],
+                        &context,
+                    )
+                    .await
+                {
+                    Ok(value) => (true, value, None),
+                    Err(e) => (false, serde_json::Value::Null, Some(e.to_string())),
+                };
+                Ok(ToolExecutionResult {
                     tool_id: tool_id.to_string(),
-                    success: true,
-                    result: value,
-                    error: None,
+                    success,
+                    result,
+                    error,
                     execution_time_ms: start_time.elapsed().as_millis() as u64,
                     logs: Vec::new(),
-                }),
-                Err(_e) => {
-                    // 如果函数调用失败，尝试直接执行
-                    // If function call fails, attempt direct execution
-                    let script_result = self.engine.execute_compiled(&script_id, &context).await?;
-                    if script_result.success {
-                        Ok(ToolExecutionResult {
-                            tool_id: tool_id.to_string(),
-                            success: true,
-                            result: script_result.value,
-                            error: None,
-                            execution_time_ms: start_time.elapsed().as_millis() as u64,
-                            logs: script_result.logs,
-                        })
-                    } else {
-                        Ok(ToolExecutionResult {
-                            tool_id: tool_id.to_string(),
-                            success: false,
-                            result: serde_json::Value::Null,
-                            error: script_result.error,
-                            execution_time_ms: start_time.elapsed().as_millis() as u64,
-                            logs: script_result.logs,
-                        })
-                    }
-                }
+                })
+            } else {
+                let script_result = self.engine.execute_compiled(&script_id, &context).await?;
+                Ok(ToolExecutionResult {
+                    tool_id: tool_id.to_string(),
+                    success: script_result.success,
+                    result: script_result.value,
+                    error: script_result.error,
+                    execution_time_ms: start_time.elapsed().as_millis() as u64,
+                    logs: script_result.logs,
+                })
             }
         } else {
             let script_result = self.engine.execute(&tool.script, &context).await?;
@@ -880,6 +874,34 @@ mod tests {
 
         assert!(result.success);
         assert_eq!(result.result, serde_json::json!(42));
+    }
+
+    #[tokio::test]
+    async fn test_entry_function_error_is_reported() {
+        let registry = ScriptToolRegistry::new(ScriptEngineConfig::default()).unwrap();
+
+        let tool = ToolBuilder::new("divide", "Divide")
+            .int_param("a", true)
+            .int_param("b", true)
+            .script("fn execute(params) { params.a / params.b }")
+            .build();
+        registry.register(tool).await.unwrap();
+
+        let input = |b: i64| {
+            HashMap::from([
+                ("a".to_string(), serde_json::json!(10)),
+                ("b".to_string(), serde_json::json!(b)),
+            ])
+        };
+
+        let result = registry.execute("divide", input(2)).await.unwrap();
+        assert!(result.success);
+        assert_eq!(result.result, serde_json::json!(5));
+
+        let result = registry.execute("divide", input(0)).await.unwrap();
+        assert!(!result.success);
+        let error = result.error.unwrap();
+        assert!(error.contains("Division by zero"), "{error}");
     }
 
     #[tokio::test]
