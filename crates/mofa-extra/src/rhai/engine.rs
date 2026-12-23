@@ -5,7 +5,7 @@
 //! Provides a secure and extensible script execution environment
 
 use super::error::{RhaiError, RhaiResult};
-use rhai::{AST, Dynamic, Engine, Map, Scope};
+use rhai::{AST, Dynamic, Engine, FnAccess, Map, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -281,6 +281,16 @@ impl CompiledScript {
 
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    /// 检查脚本是否定义了可调用的函数
+    /// Check whether the script defines a callable function with this name and arity
+    pub fn has_function(&self, function_name: &str, arity: usize) -> bool {
+        self.ast.iter_functions().any(|f| {
+            f.name == function_name
+                && f.params.len() == arity
+                && matches!(f.access, FnAccess::Public)
+        })
     }
 }
 
@@ -647,6 +657,18 @@ impl RhaiScriptEngine {
             .get(script_id)
             .ok_or_else(|| RhaiError::NotFound(format!("Script not found: {}", script_id)))?;
 
+        self.call_compiled_function(compiled, function_name, args, context)
+    }
+
+    /// 调用已编译脚本中的函数，无需缓存脚本
+    /// Call a function of a compiled script, without the script being cached
+    pub fn call_compiled_function<T: for<'de> Deserialize<'de>>(
+        &self,
+        compiled: &CompiledScript,
+        function_name: &str,
+        args: Vec<serde_json::Value>,
+        context: &ScriptContext,
+    ) -> RhaiResult<T> {
         // 准备作用域
         // Prepare scope
         let mut scope = self.global_scope.clone();
