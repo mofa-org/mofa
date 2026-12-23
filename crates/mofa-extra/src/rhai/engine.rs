@@ -5,7 +5,7 @@
 //! Provides a secure and extensible script execution environment
 
 use super::error::{RhaiError, RhaiResult};
-use rhai::{AST, Dynamic, Engine, Map, Scope};
+use rhai::{AST, Dynamic, Engine, FnAccess, Map, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -667,6 +667,19 @@ impl RhaiScriptEngine {
         // Convert result
         let json_value = dynamic_to_json(&result);
         serde_json::from_value(json_value).map_err(|e| RhaiError::Serialization(e.to_string()))
+    }
+
+    /// 检查已缓存的脚本是否定义了可调用的函数
+    /// Check whether a cached script defines a callable function with this name and arity
+    pub async fn has_function(&self, script_id: &str, function_name: &str, arity: usize) -> bool {
+        let cache = self.script_cache.read().await;
+        cache.get(script_id).is_some_and(|compiled| {
+            compiled.ast.iter_functions().any(|f| {
+                f.name == function_name
+                    && f.params.len() == arity
+                    && matches!(f.access, FnAccess::Public)
+            })
+        })
     }
 
     /// 准备执行作用域
