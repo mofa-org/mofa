@@ -982,4 +982,32 @@ mod tests {
             );
         }
     }
+
+    /// Verify that overflow falls back to the policy's own `max_delay_ms`.
+    ///
+    /// A cap above the 30,000 ms default catches a fallback that returns the
+    /// default instead of the configured value.
+    #[test]
+    fn test_retry_policy_overflow_uses_custom_max_delay() {
+        let policy = RetryPolicy {
+            retry_delay_ms: 125,
+            exponential_backoff: true,
+            max_delay_ms: 60_000,
+            ..Default::default()
+        };
+
+        for (retry_count, expected) in [
+            (0, 125),     // initial delay
+            (8, 32_000),  // growth beyond the default cap
+            (9, 60_000),  // ordinary clamping
+            (63, 60_000), // multiplication overflows
+            (64, 60_000), // power of two overflows
+        ] {
+            assert_eq!(
+                policy.get_delay(retry_count),
+                expected,
+                "retry_count: {retry_count}"
+            );
+        }
+    }
 }
