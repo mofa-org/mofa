@@ -1250,6 +1250,15 @@ impl WorkflowExecutor {
         // This avoids Future size issues caused by infinite recursion
         let sub_record = self.execute_parallel_workflow(&sub_graph, input).await?;
 
+        // A failed sub-workflow is reported inside an Ok(record); fail the node
+        // instead of marking it Completed with partial or Null output.
+        if let WorkflowStatus::Failed(e) = &sub_record.status {
+            let error = format!("Sub-workflow {} failed: {}", sub_workflow_id, e);
+            ctx.set_node_status(node.id(), NodeStatus::Failed(error.clone()))
+                .await;
+            return Err(error);
+        }
+
         // 获取子工作流的最终输出
         // Get the final output of the sub-workflow
         let output = if let Some(end_node) = sub_graph.end_nodes().first() {
@@ -1710,6 +1719,84 @@ mod tests {
             sub_output.as_str().unwrap_or("Null"),
             "hello from sub",
             "Sub-workflow output was discarded!"
+        );
+    }
+
+    /// A failed sub-workflow must fail the parent node (issue #786), not be
+    /// marked Completed with a Null output.
+    #[tokio::test]
+    async fn test_sub_workflow_failure_propagates_to_parent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let executor = WorkflowExecutor::new(ExecutorConfig::default());
+
+        let mut sub_graph = WorkflowGraph::new("failing_sub_wf", "Failing Sub Workflow");
+        sub_graph.add_node(WorkflowNode::start("sub_start"));
+        sub_graph.add_node(WorkflowNode::task(
+            "sub_task",
+            "Failing Sub Task",
+            |_ctx, _input| async move { Err("sub task exploded".to_string()) },
+        ));
+        sub_graph.add_node(WorkflowNode::end("sub_end"));
+        sub_graph.connect("sub_start", "sub_task");
+        sub_graph.connect("sub_task", "sub_end");
+        executor
+            .register_sub_workflow("failing_sub_wf", sub_graph)
+            .await;
+
+        let downstream_ran = Arc::new(AtomicBool::new(false));
+        let downstream_flag = Arc::clone(&downstream_ran);
+
+        let mut parent_graph = WorkflowGraph::new("parent_wf", "Parent Workflow");
+        parent_graph.add_node(WorkflowNode::start("parent_start"));
+        parent_graph.add_node(WorkflowNode::sub_workflow(
+            "call_sub",
+            "Call Failing Sub Workflow",
+            "failing_sub_wf",
+        ));
+        parent_graph.add_node(WorkflowNode::task(
+            "after_sub",
+            "After Sub",
+            move |_ctx, input| {
+                let flag = Arc::clone(&downstream_flag);
+                async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(input)
+                }
+            },
+        ));
+        parent_graph.add_node(WorkflowNode::end("parent_end"));
+        parent_graph.connect("parent_start", "call_sub");
+        parent_graph.connect("call_sub", "after_sub");
+        parent_graph.connect("after_sub", "parent_end");
+
+        let record = executor
+            .execute(&parent_graph, WorkflowValue::Null)
+            .await
+            .expect("execute itself should return Ok");
+
+        match &record.status {
+            WorkflowStatus::Failed(msg) => assert!(
+                msg.contains("sub task exploded"),
+                "Unexpected failure message: {}",
+                msg
+            ),
+            other => panic!("Expected Failed status from parent, got: {:?}", other),
+        }
+
+        let call_sub_status = record
+            .node_records
+            .iter()
+            .find(|r| r.node_id == "call_sub")
+            .map(|r| r.status.clone());
+        assert!(
+            matches!(call_sub_status, Some(NodeStatus::Failed(_))),
+            "Sub-workflow node should be Failed, got: {:?}",
+            call_sub_status
+        );
+        assert!(
+            !downstream_ran.load(Ordering::SeqCst),
+            "Downstream node must not run after a failed sub-workflow"
         );
     }
 
