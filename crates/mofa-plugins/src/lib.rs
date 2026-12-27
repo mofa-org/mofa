@@ -13,6 +13,7 @@
 pub mod error_conversions;
 
 pub mod asr;
+pub mod governance;
 pub mod hot_reload;
 pub mod skill;
 pub mod tool;
@@ -21,6 +22,8 @@ pub mod tts;
 pub mod wasm_runtime;
 
 pub use asr::{ASREngine, ASRPlugin, ASRPluginConfig, MockASREngine};
+pub use governance::*;
+use mofa_kernel::agent::components::governance::{ToolApprovalStatus, ToolContext};
 
 pub use mofa_kernel::{
     AgentPlugin, PluginConfig, PluginContext, PluginError, PluginEvent, PluginMetadata,
@@ -445,15 +448,45 @@ pub trait ToolExecutor: Send + Sync {
         let _ = arguments;
         Ok(())
     }
+
+    /// Permissions required before executing this tool.
+    fn required_permissions(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Whether this tool requires explicit human approval.
+    fn requires_confirmation(&self) -> bool {
+        self.definition().requires_confirmation
+    }
+
+    /// Execute the tool with an explicit governance context.
+    ///
+    /// Default implementation delegates to [`ToolExecutor::execute`] so
+    /// existing tool implementations remain compatible.
+    async fn execute_with_context(
+        &self,
+        arguments: serde_json::Value,
+        ctx: &ToolContext,
+    ) -> PluginResult<serde_json::Value> {
+        let _ = ctx;
+        self.execute(arguments).await
+    }
 }
 
 /// 工具插件
 /// Tool plugin
+///
+/// Cloning a `ToolPlugin` shares the registered tools, call history,
+/// governor, idempotency store and outbox store, so clones observe the same
+/// governance state while each clone can still be used through `&mut self`
+/// APIs.
+#[derive(Clone)]
 pub struct ToolPlugin {
     metadata: PluginMetadata,
     state: PluginState,
-    tools: HashMap<String, Box<dyn ToolExecutor>>,
-    call_history: Vec<ToolCall>,
+    tools: HashMap<String, Arc<dyn ToolExecutor>>,
+    call_history: Arc<parking_lot::Mutex<Vec<ToolCall>>>,
+    governor: Option<Arc<ToolGovernor>>,
 }
 
 impl ToolPlugin {
@@ -467,15 +500,32 @@ impl ToolPlugin {
             metadata,
             state: PluginState::Unloaded,
             tools: HashMap::new(),
-            call_history: Vec::new(),
+            call_history: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            governor: None,
         }
+    }
+
+    /// Attach a governance engine to this plugin.
+    pub fn with_governor(mut self, governor: Arc<ToolGovernor>) -> Self {
+        self.governor = Some(governor);
+        self
+    }
+
+    /// Set/clear the governance engine.
+    pub fn set_governor(&mut self, governor: Arc<ToolGovernor>) {
+        self.governor = Some(governor);
+    }
+
+    /// Access the governance engine, if configured.
+    pub fn governor(&self) -> Option<Arc<ToolGovernor>> {
+        self.governor.clone()
     }
 
     /// 注册工具
     /// Register tool
     pub fn register_tool<T: ToolExecutor + 'static>(&mut self, tool: T) {
         let name = tool.definition().name.clone();
-        self.tools.insert(name.clone(), Box::new(tool));
+        self.tools.insert(name.clone(), Arc::new(tool));
         info!("Registered tool: {}", name);
     }
 
@@ -501,11 +551,78 @@ impl ToolPlugin {
 
         // 记录调用
         // Record call
-        self.call_history.push(call.clone());
+        self.call_history.lock().push(call.clone());
 
         // 执行工具
         // Execute tool
         match tool.execute(call.arguments).await {
+            Ok(result) => Ok(ToolResult {
+                call_id: call.call_id,
+                success: true,
+                result,
+                error: None,
+            }),
+            Err(e) => Ok(ToolResult {
+                call_id: call.call_id,
+                success: false,
+                result: serde_json::Value::Null,
+                error: Some(e.to_string()),
+            }),
+        }
+    }
+
+    /// Call a tool with a governance context.
+    ///
+    /// When a [`ToolGovernor`] is configured the call goes through
+    /// permission, approval, idempotency, timeout/cancellation, outbox and
+    /// compensation handling. Without a governor baseline permission,
+    /// approval and active-context checks are still enforced.
+    pub async fn call_tool_with_context(
+        &mut self,
+        call: ToolCall,
+        ctx: &ToolContext,
+    ) -> PluginResult<ToolResult> {
+        let tool = self.tools.get(&call.name).ok_or_else(|| {
+            PluginError::ExecutionFailed(format!("Tool not found: {}", call.name))
+        })?;
+
+        tool.validate(&call.arguments)?;
+        self.call_history.lock().push(call.clone());
+
+        let result = if let Some(governor) = self.governor.clone() {
+            governor
+                .execute_governed(
+                    &call.name,
+                    &call.arguments,
+                    &tool.required_permissions(),
+                    tool.requires_confirmation(),
+                    ctx,
+                    || tool.execute_with_context(call.arguments.clone(), ctx),
+                )
+                .await
+        } else {
+            ctx.check_active()
+                .map_err(|e| PluginError::ExecutionFailed(e.to_string()))?;
+            ctx.check_permissions(&tool.required_permissions())
+                .map_err(|e| PluginError::ExecutionFailed(e.to_string()))?;
+            // Without a governor, only explicit rejection/pending approval
+            // states block execution; default contexts keep legacy behavior.
+            if ctx.approval_status == ToolApprovalStatus::Rejected {
+                return Err(PluginError::ExecutionFailed(format!(
+                    "tool '{}' approval was rejected",
+                    call.name
+                )));
+            }
+            if ctx.approval_status == ToolApprovalStatus::Pending {
+                return Err(PluginError::ExecutionFailed(format!(
+                    "tool '{}' approval is pending",
+                    call.name
+                )));
+            }
+            tool.execute_with_context(call.arguments.clone(), ctx).await
+        };
+
+        match result {
             Ok(result) => Ok(ToolResult {
                 call_id: call.call_id,
                 success: true,
@@ -586,7 +703,7 @@ impl AgentPlugin for ToolPlugin {
         );
         stats.insert(
             "call_count".to_string(),
-            serde_json::json!(self.call_history.len()),
+            serde_json::json!(self.call_history.lock().len()),
         );
         stats
     }

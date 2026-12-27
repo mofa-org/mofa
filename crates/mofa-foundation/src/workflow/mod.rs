@@ -52,12 +52,54 @@ pub mod telemetry;
 
 pub mod dsl;
 
+#[cfg(any(
+    feature = "workflow-runtime",
+    feature = "persistence-postgres",
+    feature = "enterprise"
+))]
+pub mod runtime_engine;
+#[cfg(any(
+    feature = "workflow-runtime",
+    feature = "persistence-postgres",
+    feature = "enterprise"
+))]
+pub mod runtime_store;
+
 // Re-export kernel workflow types for convenience
 pub use mofa_kernel::workflow::{
     Command, CompiledGraph, ControlFlow, END, GraphConfig, GraphState, JsonState, NodeFunc,
     Reducer, ReducerType, RemainingSteps, RuntimeContext, START, SendCommand, StateSchema,
     StateUpdate,
 };
+
+#[cfg(any(
+    feature = "workflow-runtime",
+    feature = "persistence-postgres",
+    feature = "enterprise"
+))]
+pub use mofa_kernel::workflow::{
+    NodeRunStatus, WorkflowCheckpoint, WorkflowDefinitionRecord, WorkflowEvent, WorkflowNodeRun,
+    WorkflowRun, WorkflowRunStatus, WorkflowRuntimeError, WorkflowRuntimeResult,
+    WorkflowRuntimeStore, WorkflowVersionInfo,
+};
+
+#[cfg(any(
+    feature = "workflow-runtime",
+    feature = "persistence-postgres",
+    feature = "enterprise"
+))]
+pub use runtime_engine::{
+    LlmAgentWorkflowAgent, ReplayRunOptions, ReplayRunResult, ResumeRunOptions, RuntimeResult,
+    StartRunOptions, StartRunResult, TaskCallContext, TaskHandler, TaskHandlerFuture,
+    WorkflowAgent, WorkflowAgentContext, WorkflowExecutionEngine, WorkflowRuntime,
+    parse_definition_document, validate_workflow_definition,
+};
+#[cfg(any(
+    feature = "workflow-runtime",
+    feature = "persistence-postgres",
+    feature = "enterprise"
+))]
+pub use runtime_store::PostgresWorkflowRuntimeStore;
 
 // Re-export kernel telemetry types
 pub use mofa_kernel::workflow::telemetry::{

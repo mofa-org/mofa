@@ -104,7 +104,23 @@ flowchart LR
 - Session / daily budget enforcement and quota control on every LLM call
 - Prometheus token metrics and an OpenAI-compatible gateway API
 
-**Planned in the [Enterprise Track](#enterprise-track)**: durable per-tenant ledgers, credits balances, plans & invoicing, and recharge channels.
+**Enterprise billing closed loop (enable `enterprise` feature):**
+
+- Multi-tenant identity, per-user/tenant API keys with scoped authentication and audit logs
+- PostgreSQL-backed pricing rules and credit conversion rates, with price snapshots stored per usage record
+- Tenant and end-user credit accounts (prepaid / then-tenant / tenant-pool modes) with idempotent hold → settle → release
+- Persistent budgets, plans, subscriptions, statements, invoicing and usage reports
+- Recharge packages, orders, Alipay / WeChat Pay channels, signed webhooks, refunds and reconciliation
+- Gateway HTTP API under `/api/v1/admin/*`, `/api/v1/credits/*`, `/api/v1/recharge/*`, `/api/v1/subscriptions*` and `/api/v1/payments/webhooks/{channel}`
+
+**Business integration (agents embedded in business systems):**
+
+- Tenant data source connectors (PostgreSQL transactions, read-only mode, row limits, statement timeouts, schema introspection, idempotent writes)
+- Executable workflow DSL (YAML / TOML / JSON) with JSON Schema validation, templates, loops, parallel/join/sub-workflow nodes, LLM / SQL / HTTP / tool executors and failure/compensation routes
+- Durable PostgreSQL workflow runtime: versioned definitions, idempotent run keys, wait/HITL pause & resume, cancellation, node checkpoints/events and run replay
+- Tool execution governance: `ToolContext` propagation, permission/HITL gates, idempotency/outbox/compensation, Postgres and MCP HTTP tool adapters, OpenAI JSON Schema structured outputs
+- Stable OpenAPI 3.1 contract at `GET /api/v1/openapi.json`, plus dependency-free [Python](sdk/python/README.md) and [Java](sdk/java/README.md) gateway SDKs and UniFFI `WorkflowRuntimeService` bindings
+- Quota checks, audit log filtering (action/resource/actor/time), enterprise cost views in the monitoring dashboard
 
 ### MoFA vs Token Relay Stations
 
@@ -332,12 +348,12 @@ MoFA integrates the [Rhai](https://github.com/rhaiscript/rhai) embedded scriptin
 - [ ] Evolve into agent operating system
 
 ### Enterprise Track
-- [ ] Multi-tenant user system & authentication (user/tenant entities, per-user API keys, gateway auth)
-- [ ] Durable usage→cost ledger (persistent budgets & quotas, tenant attribution)
-- [ ] Token audit & reporting (per-tenant/per-user queries, admin APIs, dashboard views)
-- [ ] Credits system (DB-configured token pricing → credits conversion, balance accounts, real-time deduction)
-- [ ] Plans, billing & invoicing (credit packages, statements, tenant cost allocation)
-- [ ] Recharge & payment channels (top-up flow, balance transaction history)
+- [x] Multi-tenant user system & authentication (user/tenant entities, per-user API keys, gateway auth)
+- [x] Durable usage→cost ledger (persistent budgets & quotas, tenant attribution)
+- [x] Token audit & reporting (per-tenant/per-user queries, admin APIs, dashboard views)
+- [x] Credits system (DB-configured token pricing → credits conversion, balance accounts, real-time deduction)
+- [x] Plans, billing & invoicing (credit packages, statements, tenant cost allocation)
+- [x] Recharge & payment channels (top-up flow, balance transaction history)
 
 ## Quick Start
 
@@ -351,6 +367,101 @@ mofa-sdk = "0.1.0"
 ```
 
 See [Quick Start](/docs/QuickStart.md) for the full guide!
+
+### Business Integration SDK (Closed Loop)
+
+Enable `enterprise` to run the complete metering → credits → billing → agent chain through `mofa-sdk` alone:
+
+```toml
+[dependencies]
+mofa-sdk = { version = "0.1", features = ["enterprise"] }
+```
+
+```rust
+use std::sync::Arc;
+use chrono::{Duration, Utc};
+use mofa_sdk::enterprise::{
+    CreditOwnerType, Currency, EnterpriseServices, PostgresEnterpriseStore, PriceRule, UserRole,
+};
+use mofa_sdk::llm::LLMClient;
+use mofa_sdk::workflow::{
+    PostgresWorkflowRuntimeStore, StartRunOptions, WorkflowRuntime, WorkflowRuntimeStore,
+};
+
+let store = PostgresEnterpriseStore::connect(&database_url).await?;
+store.run_migrations().await?;
+let services = Arc::new(EnterpriseServices::new(Arc::new(store.clone())));
+
+let tenant = services.identity.create_tenant("Acme", "acme", Currency::Cny).await?;
+let user = services.identity
+    .create_user(tenant.id, "alice@acme.test", "Alice", UserRole::TenantAdmin)
+    .await?;
+let issued = services.identity
+    .create_api_key(tenant.id, Some(user.id), "laptop", vec!["chat:write".into()], None)
+    .await?;
+let auth_ctx = services.identity.authenticate(&issued.plaintext_key).await?;
+
+services.pricing.create_credit_rate(Currency::Cny, 1_000_000).await?;
+let mut rule = PriceRule::new(None, "openai", "gpt-4o", Currency::Cny, 3_000_000, 4_000_000, 0)?;
+rule.effective_from = Utc::now() - Duration::hours(1);
+services.pricing.create_price_rule(rule).await?;
+services.credits.grant(tenant.id, CreditOwnerType::Tenant, tenant.id, 10_000_000, "welcome", None, None).await?;
+
+let llm = LLMClient::new(provider).with_billing_services(services.clone(), tenant.id, Some(user.id));
+let reply = llm.chat().user("hello").max_tokens(256).send().await?;
+
+let workflow_store = Arc::new(PostgresWorkflowRuntimeStore::connect(&database_url).await?);
+workflow_store.run_migrations().await?;
+let runtime = WorkflowRuntime::new(workflow_store as Arc<dyn WorkflowRuntimeStore>);
+let engine = runtime.engine();
+engine.set_enterprise_services(services.clone()).await;
+engine.set_sql_executor(Arc::new(data_source_service)).await;
+engine.set_tool_plugin(tool_plugin).await;
+engine.set_governor(governor).await;
+engine.register_llm_agent("metered-agent", Arc::new(metered_agent)).await;
+
+let saved = runtime.save_definition(tenant.id, &definition).await?;
+let run = runtime.start_run(StartRunOptions {
+    tenant_id: tenant.id,
+    workflow_id: "order-flow".into(),
+    version: None,
+    input: serde_json::json!({ "order_id": "A-1", "amount": 42 }),
+    idempotency_key: Some("order-A-1".into()),
+    created_by: Some(user.id),
+    wait: true,
+}).await?;
+```
+
+`WorkflowRuntime` supports versioned definitions, idempotent run keys, Wait/HITL `resume_run`, `replay_run`, `cancel_run`, `recover_runs`, node checkpoints and ordered events. `ToolPlugin` + `ToolGovernor` enforce `ToolContext` tenant/user/run/node propagation, permissions, approval, timeouts, idempotent replay, outbox emission and compensation. A complete runnable SDK-only example lives in [`examples/enterprise_closed_loop`](examples/enterprise_closed_loop).
+
+#### DSL Task Executor Fields (Tool / SQL)
+
+Workflow definitions can be YAML, TOML or JSON; tool and SQL tasks use:
+
+```yaml
+nodes:
+  - type: task
+    id: charge
+    executor_type: tool
+    tool_name: billing.charge         # alias: tool
+    arguments: { amount: "{{ input.amount }}" }
+    permissions: ["billing:write"]    # ToolContext permissions; supports "*" and "prefix:*"
+    approval: approved                # alias: approval_status (approved|rejected|pending|not_required)
+    timeout_ms: 5000                  # must be > 0
+    outbox_topic: billing.events      # enqueues an outbox entry on success
+
+  - type: task
+    id: load
+    executor_type: sql
+    data_source_id: "<data-source-uuid>"
+    query: "SELECT label, amount FROM orders WHERE label = $1"
+    params: ["{{ run.input.label }}"] # template-rendered positional ($1, $2, ...) params
+    mode: read                        # read (default) | write
+    max_rows: 50
+    timeout_ms: 5000
+```
+
+Task nodes also support `executor_type: function | http | script`, node `config.on_error` failure/compensation routing and `retry_policy`; workflows support `task`, `llm_agent`, `wait` (HITL pause/resume), `loop`, `parallel`/`join`, `sub_workflow` and `transform` nodes.
 
 The runtime mode is most suitable for scenarios that require building complete agent workflows, specifically including:
 

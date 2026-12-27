@@ -253,6 +253,126 @@ impl OpenAIProvider {
         &self.config
     }
 
+    /// Map the SDK response format to the async-openai wire format.
+    pub(crate) fn convert_response_format(
+        format: &ResponseFormat,
+    ) -> LLMResult<Option<async_openai::types::ResponseFormat>> {
+        match format.format_type.as_str() {
+            "json_object" => Ok(Some(async_openai::types::ResponseFormat::JsonObject)),
+            "json_schema" => {
+                let schema = format.json_schema.clone().ok_or_else(|| {
+                    LLMError::ConfigError(
+                        "json_schema response_format requires a JSON Schema payload".to_string(),
+                    )
+                })?;
+                Ok(Some(async_openai::types::ResponseFormat::JsonSchema {
+                    json_schema: async_openai::types::ResponseFormatJsonSchema {
+                        description: Some(
+                            "Structured JSON response that matches the requested schema"
+                                .to_string(),
+                        ),
+                        name: "response".to_string(),
+                        schema: Some(schema),
+                        strict: Some(true),
+                    },
+                }))
+            }
+            "text" => Ok(None),
+            _ => Ok(None),
+        }
+    }
+
+    /// Build an OpenAI chat completion request body shared by chat and streaming.
+    fn build_chat_request(
+        &self,
+        request: &ChatCompletionRequest,
+        stream: bool,
+    ) -> LLMResult<async_openai::types::CreateChatCompletionRequest> {
+        let messages = Self::convert_messages(&request.messages)?;
+
+        let model = if request.model.is_empty() {
+            self.config.default_model.clone()
+        } else {
+            request.model.clone()
+        };
+
+        let mut builder = CreateChatCompletionRequestArgs::default();
+        builder.model(&model).messages(messages);
+        if stream {
+            builder.stream(true);
+        }
+
+        if let Some(temp) = request.temperature {
+            builder.temperature(temp);
+        } else {
+            builder.temperature(self.config.default_temperature);
+        }
+
+        if let Some(max_tokens) = request.max_tokens {
+            builder.max_tokens(max_tokens);
+        }
+
+        if let Some(top_p) = request.top_p {
+            builder.top_p(top_p);
+        }
+
+        if let Some(ref stop) = request.stop {
+            builder.stop(stop.clone());
+        }
+
+        if let Some(freq_penalty) = request.frequency_penalty {
+            builder.frequency_penalty(freq_penalty);
+        }
+
+        if let Some(pres_penalty) = request.presence_penalty {
+            builder.presence_penalty(pres_penalty);
+        }
+
+        if let Some(ref user) = request.user {
+            builder.user(user);
+        }
+
+        // 设置工具
+        // Set tools
+        if let Some(ref tools) = request.tools
+            && !tools.is_empty()
+        {
+            let converted_tools = Self::convert_tools(tools)?;
+            builder.tools(converted_tools);
+
+            // 设置 tool_choice
+            // Set tool_choice
+            if let Some(ref choice) = request.tool_choice {
+                let tc = match choice {
+                    ToolChoice::Auto => ChatCompletionToolChoiceOption::Auto,
+                    ToolChoice::None => ChatCompletionToolChoiceOption::None,
+                    ToolChoice::Required => ChatCompletionToolChoiceOption::Required,
+                    ToolChoice::Specific { function, .. } => ChatCompletionToolChoiceOption::Named(
+                        async_openai::types::ChatCompletionNamedToolChoice {
+                            r#type: ChatCompletionToolType::Function,
+                            function: async_openai::types::FunctionName {
+                                name: function.name.clone(),
+                            },
+                        },
+                    ),
+                };
+                builder.tool_choice(tc);
+            }
+        }
+
+        // 设置响应格式
+        // Set response format
+        if let Some(ref format) = request.response_format
+            && let Some(mapped) = Self::convert_response_format(format)?
+        {
+            builder.response_format(mapped);
+        }
+
+        builder
+            .build()
+            .map_err(|e| LLMError::ConfigError(e.to_string()))
+    }
+
     /// 转换消息格式
     /// Convert message format
     fn convert_messages(
@@ -546,88 +666,7 @@ impl LLMProvider for OpenAIProvider {
     }
 
     async fn chat(&self, request: ChatCompletionRequest) -> LLMResult<ChatCompletionResponse> {
-        let messages = Self::convert_messages(&request.messages)?;
-
-        let model = if request.model.is_empty() {
-            self.config.default_model.clone()
-        } else {
-            request.model.clone()
-        };
-
-        let mut builder = CreateChatCompletionRequestArgs::default();
-        builder.model(&model).messages(messages);
-
-        // 设置可选参数
-        // Set optional parameters
-        if let Some(temp) = request.temperature {
-            builder.temperature(temp);
-        } else {
-            builder.temperature(self.config.default_temperature);
-        }
-
-        if let Some(max_tokens) = request.max_tokens {
-            builder.max_tokens(max_tokens);
-        }
-
-        if let Some(top_p) = request.top_p {
-            builder.top_p(top_p);
-        }
-
-        if let Some(ref stop) = request.stop {
-            builder.stop(stop.clone());
-        }
-
-        if let Some(freq_penalty) = request.frequency_penalty {
-            builder.frequency_penalty(freq_penalty);
-        }
-
-        if let Some(pres_penalty) = request.presence_penalty {
-            builder.presence_penalty(pres_penalty);
-        }
-
-        if let Some(ref user) = request.user {
-            builder.user(user);
-        }
-
-        // 设置工具
-        // Set tools
-        if let Some(ref tools) = request.tools
-            && !tools.is_empty()
-        {
-            let converted_tools = Self::convert_tools(tools)?;
-            builder.tools(converted_tools);
-
-            // 设置 tool_choice
-            // Set tool_choice
-            if let Some(ref choice) = request.tool_choice {
-                let tc = match choice {
-                    ToolChoice::Auto => ChatCompletionToolChoiceOption::Auto,
-                    ToolChoice::None => ChatCompletionToolChoiceOption::None,
-                    ToolChoice::Required => ChatCompletionToolChoiceOption::Required,
-                    ToolChoice::Specific { function, .. } => ChatCompletionToolChoiceOption::Named(
-                        async_openai::types::ChatCompletionNamedToolChoice {
-                            r#type: ChatCompletionToolType::Function,
-                            function: async_openai::types::FunctionName {
-                                name: function.name.clone(),
-                            },
-                        },
-                    ),
-                };
-                builder.tool_choice(tc);
-            }
-        }
-
-        // 设置响应格式
-        // Set response format
-        if let Some(ref format) = request.response_format
-            && format.format_type == "json_object"
-        {
-            builder.response_format(async_openai::types::ResponseFormat::JsonObject);
-        }
-
-        let openai_request = builder
-            .build()
-            .map_err(|e| LLMError::ConfigError(e.to_string()))?;
+        let openai_request = self.build_chat_request(&request, false)?;
 
         let response = self
             .client
@@ -640,37 +679,7 @@ impl LLMProvider for OpenAIProvider {
     }
 
     async fn chat_stream(&self, request: ChatCompletionRequest) -> LLMResult<ChatStream> {
-        let messages = Self::convert_messages(&request.messages)?;
-
-        let model = if request.model.is_empty() {
-            self.config.default_model.clone()
-        } else {
-            request.model.clone()
-        };
-
-        let mut builder = CreateChatCompletionRequestArgs::default();
-        builder.model(&model).messages(messages).stream(true);
-
-        if let Some(temp) = request.temperature {
-            builder.temperature(temp);
-        }
-
-        if let Some(max_tokens) = request.max_tokens {
-            builder.max_tokens(max_tokens);
-        }
-
-        // 设置工具
-        // Set tools
-        if let Some(ref tools) = request.tools
-            && !tools.is_empty()
-        {
-            let converted_tools = Self::convert_tools(tools)?;
-            builder.tools(converted_tools);
-        }
-
-        let openai_request = builder
-            .build()
-            .map_err(|e| LLMError::ConfigError(e.to_string()))?;
+        let openai_request = self.build_chat_request(&request, true)?;
 
         let stream = self
             .client
@@ -974,5 +983,87 @@ mod tests {
     fn test_provider_name() {
         let provider = OpenAIProvider::new("test-key");
         assert_eq!(provider.name(), "openai");
+    }
+
+    #[test]
+    fn test_convert_response_format_mappings() {
+        match OpenAIProvider::convert_response_format(&ResponseFormat::json()).unwrap() {
+            Some(async_openai::types::ResponseFormat::JsonObject) => {}
+            other => panic!("unexpected json_object mapping: {other:?}"),
+        }
+
+        assert!(
+            OpenAIProvider::convert_response_format(&ResponseFormat::text())
+                .unwrap()
+                .is_none()
+        );
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "answer": { "type": "string" } },
+            "required": ["answer"],
+            "additionalProperties": false
+        });
+        match OpenAIProvider::convert_response_format(&ResponseFormat::json_schema(schema.clone()))
+            .unwrap()
+        {
+            Some(async_openai::types::ResponseFormat::JsonSchema { json_schema }) => {
+                assert_eq!(json_schema.name, "response");
+                assert_eq!(json_schema.schema, Some(schema));
+                assert_eq!(json_schema.strict, Some(true));
+                assert!(json_schema.description.is_some());
+            }
+            other => panic!("unexpected json_schema mapping: {other:?}"),
+        }
+
+        let missing = ResponseFormat {
+            format_type: "json_schema".to_string(),
+            json_schema: None,
+        };
+        assert!(matches!(
+            OpenAIProvider::convert_response_format(&missing),
+            Err(LLMError::ConfigError(_))
+        ));
+    }
+
+    #[test]
+    fn test_build_chat_request_applies_json_schema_and_sampling_params() {
+        let provider = OpenAIProvider::new("test-key");
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"]
+        });
+
+        let mut request = ChatCompletionRequest::new("gpt-4o-mini");
+        request.messages.push(ChatMessage::user("hi"));
+        request.response_format = Some(ResponseFormat::json_schema(schema.clone()));
+        request.top_p = Some(0.8);
+        request.stop = Some(vec!["END".to_string()]);
+        request.frequency_penalty = Some(0.1);
+        request.presence_penalty = Some(0.2);
+        request.user = Some("user-1".to_string());
+
+        let body = provider.build_chat_request(&request, false).unwrap();
+        assert_eq!(body.stream, None);
+        match body.response_format {
+            Some(async_openai::types::ResponseFormat::JsonSchema { json_schema }) => {
+                assert_eq!(json_schema.schema, Some(schema.clone()));
+                assert_eq!(json_schema.name, "response");
+            }
+            other => panic!("unexpected response_format: {other:?}"),
+        }
+        assert_eq!(body.top_p, Some(0.8));
+        assert_eq!(body.frequency_penalty, Some(0.1));
+        assert_eq!(body.presence_penalty, Some(0.2));
+        assert_eq!(body.user.as_deref(), Some("user-1"));
+        assert!(body.stop.is_some());
+
+        let stream_body = provider.build_chat_request(&request, true).unwrap();
+        assert_eq!(stream_body.stream, Some(true));
+        assert!(matches!(
+            stream_body.response_format,
+            Some(async_openai::types::ResponseFormat::JsonSchema { .. })
+        ));
     }
 }

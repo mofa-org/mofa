@@ -22,6 +22,7 @@ publish = true
 
 [features]
 default = []
+enterprise = ["mofa-foundation/enterprise"]
 otlp-metrics = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
@@ -74,6 +75,7 @@ tokio-tungstenite = "0.24"
 futures-util = "0.3"
 mofa-foundation = { path = "../mofa-foundation" }
 mofa-kernel = { path = "../mofa-kernel" }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
 
 [lints]
 workspace = true

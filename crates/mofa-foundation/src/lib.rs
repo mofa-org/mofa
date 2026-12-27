@@ -28,11 +28,18 @@ pub mod messaging;
 // persistence module
 pub mod persistence;
 
+// enterprise identity, pricing, credits, billing and payments (PostgreSQL)
+#[cfg(feature = "enterprise")]
+pub mod enterprise;
+
 // llm module
 pub mod llm;
 
 // workflow module
 pub mod workflow;
+
+// data source management and SQL execution implementations
+pub mod data;
 
 // coordination module
 pub mod coordination;

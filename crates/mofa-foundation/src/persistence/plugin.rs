@@ -46,7 +46,7 @@ where
         tenant_id: Uuid,
         agent_id: Uuid,
     ) -> LLMResult<Self> {
-        let session = ChatSession::new(user_id, agent_id);
+        let session = ChatSession::new(user_id, agent_id).with_tenant_id(tenant_id);
         store
             .create_session(&session)
             .await
@@ -149,7 +149,7 @@ where
     /// 创建新会话
     /// Create a new session
     pub async fn new_session(&mut self) -> LLMResult<Uuid> {
-        let session = ChatSession::new(self.user_id, self.agent_id);
+        let session = ChatSession::new(self.user_id, self.agent_id).with_tenant_id(self.tenant_id);
         self.store
             .create_session(&session)
             .await
@@ -170,6 +170,24 @@ where
 // PersistencePlugin - 实现 AgentPlugin trait
 // PersistencePlugin - Implements AgentPlugin trait
 // ============================================================================
+
+/// Infer the provider name from a model identifier for cost lookup.
+fn infer_provider(model: &str) -> &'static str {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("claude") {
+        "anthropic"
+    } else if lower.contains("gemini") {
+        "gemini"
+    } else if lower.contains("qwen")
+        || lower.contains("llama")
+        || lower.contains("ollama")
+        || lower.contains("local")
+    {
+        "ollama"
+    } else {
+        "openai"
+    }
+}
 
 /// 持久化插件
 /// Persistence Plugin
@@ -663,6 +681,7 @@ impl crate::llm::agent::LLMAgentEventHandler for PersistencePlugin {
             let now = chrono::Utc::now();
             let request_time = now - chrono::Duration::milliseconds(latency as i64);
 
+            let registry = crate::cost::InMemoryPricingRegistry::with_defaults();
             let mut api_call = LLMApiCall::success(
                 session_id,
                 self.agent_id,
@@ -675,7 +694,8 @@ impl crate::llm::agent::LLMAgentEventHandler for PersistencePlugin {
                 metadata.completion_tokens as i32,
                 request_time,
                 now,
-            );
+            )
+            .with_auto_price(&registry, infer_provider(&metadata.model));
 
             // 设置 response_id
             // Set response_id

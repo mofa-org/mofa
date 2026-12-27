@@ -123,7 +123,11 @@ s3 = ["dep:mofa-integrations", "mofa-integrations/s3", "dep:mime_guess"]
 openai-compat = ["dep:async-openai", "dep:subtle"]
 
 # Full feature set (all optional features)
-full = ["monitoring", "socketio", "s3", "openai-compat"]
+full = ["monitoring", "socketio", "s3", "openai-compat", "enterprise"]
+
+# Enterprise billing closed loop (PostgreSQL-backed identity, pricing, credits,
+# budgets, statements, recharge and payment webhooks)
+enterprise = ["mofa-foundation/enterprise"]
 
 [dev-dependencies]
 tokio = { version = "1.42", features = ["full", "test-util"] }
@@ -131,6 +135,7 @@ tower = { version = "0.5", features = ["util"] }
 serde_json = "1.0"
 reqwest = { version = "0.12", features = ["json"] }
 criterion = { version = "0.5", features = ["async_tokio"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
 
 [[bench]]
 name = "proxy_bench"

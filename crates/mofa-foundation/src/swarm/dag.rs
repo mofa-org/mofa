@@ -267,9 +267,7 @@ impl SubtaskDAG {
                             // so running the downstream would feed it missing data.
                             // Leave it Pending and let the scheduler's stall handling
                             // mark it Skipped at the end of the run.
-                            DependencyKind::DataFlow => {
-                                dep.status == SubtaskStatus::Completed
-                            }
+                            DependencyKind::DataFlow => dep.status == SubtaskStatus::Completed,
                             DependencyKind::Soft => true,
                         }
                     })

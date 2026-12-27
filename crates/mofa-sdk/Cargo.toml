@@ -30,6 +30,10 @@ qdrant = ["mofa-foundation/qdrant"]
 openai-speech = ["dep:mofa-integrations", "mofa-integrations/openai-speech"]
 elevenlabs    = ["dep:mofa-integrations", "mofa-integrations/elevenlabs"]
 deepgram      = ["dep:mofa-integrations", "mofa-integrations/deepgram"]
+# Enable durable PostgreSQL workflow runtime (store + execution engine)
+workflow-runtime = ["mofa-foundation/workflow-runtime", "sqlx"]
+# Enable enterprise billing, credits, plans and payment channels
+enterprise = ["mofa-foundation/enterprise", "mofa-monitoring?/enterprise", "workflow-runtime"]
 
 [dependencies]
 # Core dependencies
@@ -51,6 +55,7 @@ serde_json.workspace = true
 [dev-dependencies]
 # For tests
 tempfile.workspace = true
+chrono.workspace = true
 
 [lib]
 crate-type = ["lib"]

@@ -318,17 +318,20 @@ impl SimpleToolRegistry {
             mofa_kernel::agent::error::AgentError::NotFound(format!("Tool '{}' not found", name))
         })?;
 
-        // Check if review is needed (for destructive operations)
+        // Check if review is needed (destructive operations or tools that
+        // explicitly require human confirmation)
+        let args_json = serde_json::to_value(&input.arguments).unwrap_or(serde_json::json!({}));
         if let Some(ref review_handler) = self.review_handler {
-            // Check if tool requires review (e.g., DELETE operations)
+            // Check if tool requires review (e.g., DELETE operations or explicit confirmation)
             let tool_name = tool.name();
-            let requires_review = tool_name.to_lowercase().contains("delete")
-                || tool_name.to_lowercase().contains("remove")
-                || tool_name.to_lowercase().contains("drop");
+            let lowered = tool_name.to_lowercase();
+            let requires_review = tool.requires_confirmation()
+                || lowered.contains("delete")
+                || lowered.contains("remove")
+                || lowered.contains("drop");
 
             if requires_review {
                 // Create review context
-                let args_json = serde_json::to_value(&input).unwrap_or(serde_json::json!({}));
                 let trace = ExecutionTrace {
                     steps: vec![ExecutionStep {
                         step_id: format!("tool:{}", tool_name),
@@ -340,14 +343,14 @@ impl SimpleToolRegistry {
                     }],
                     duration_ms: 0,
                 };
-                let review_context = ReviewContext::new(trace, args_json);
+                let review_context = ReviewContext::new(trace, args_json.clone());
 
                 // Request review
                 match review_handler
                     .request_tool_call_review(
                         execution_id,
                         tool_name,
-                        serde_json::to_value(&input).unwrap_or(serde_json::json!({})),
+                        args_json.clone(),
                         review_context,
                     )
                     .await
@@ -391,12 +394,14 @@ impl SimpleToolRegistry {
             }
         }
 
-        // Execute tool
-        tool.execute_dynamic(
-            serde_json::to_value(&input).unwrap_or(serde_json::json!({})),
-            ctx,
-        )
-        .await
+        // Execute tool, propagating the governance context when present
+        match input.context.clone() {
+            Some(tool_ctx) => {
+                tool.execute_dynamic_with_context(args_json, ctx, &tool_ctx)
+                    .await
+            }
+            None => tool.execute_dynamic(args_json, ctx).await,
+        }
     }
 }
 
@@ -641,5 +646,235 @@ mod tests {
             .unwrap();
 
         assert!(result.success);
+    }
+
+    mod hitl_review {
+        use super::*;
+        use crate::hitl::handlers::ToolReviewHandler;
+        use crate::hitl::manager::{ReviewManager, ReviewManagerConfig};
+        use crate::hitl::notifier::ReviewNotifier;
+        use crate::hitl::policy_engine::ReviewPolicyEngine;
+        use crate::hitl::store::InMemoryReviewStore;
+        use mofa_kernel::agent::components::governance::ToolContext;
+        use mofa_kernel::hitl::{ReviewRequestId, ReviewResponse};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        fn review_manager() -> Arc<ReviewManager> {
+            Arc::new(ReviewManager::new(
+                Arc::new(InMemoryReviewStore::new()),
+                Arc::new(ReviewNotifier::new(Vec::new())),
+                Arc::new(ReviewPolicyEngine::new(Vec::new())),
+                None,
+                ReviewManagerConfig::default(),
+            ))
+        }
+
+        #[derive(Clone)]
+        struct ConfirmationTool {
+            calls: Arc<AtomicUsize>,
+            seen_context: Arc<std::sync::Mutex<Option<ToolContext>>>,
+            seen_input_context: Arc<std::sync::Mutex<Option<ToolContext>>>,
+        }
+
+        impl ConfirmationTool {
+            fn new() -> Self {
+                Self {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    seen_context: Arc::new(std::sync::Mutex::new(None)),
+                    seen_input_context: Arc::new(std::sync::Mutex::new(None)),
+                }
+            }
+        }
+
+        #[async_trait]
+        impl mofa_kernel::agent::components::tool::Tool for ConfirmationTool {
+            fn name(&self) -> &str {
+                "sensitive_action"
+            }
+
+            fn description(&self) -> &str {
+                "Requires explicit human confirmation"
+            }
+
+            fn parameters_schema(&self) -> Value {
+                json!({
+                    "type": "object",
+                    "properties": { "target": { "type": "string" } }
+                })
+            }
+
+            fn requires_confirmation(&self) -> bool {
+                true
+            }
+
+            async fn execute(&self, _input: ToolInput, _ctx: &AgentContext) -> ToolResult {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                ToolResult::success(json!({"executed": true, "via": "legacy"}))
+            }
+
+            async fn execute_with_context(
+                &self,
+                input: ToolInput,
+                _ctx: &AgentContext,
+                tool_ctx: &ToolContext,
+            ) -> ToolResult {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                *self.seen_context.lock().unwrap() = Some(tool_ctx.clone());
+                *self.seen_input_context.lock().unwrap() = input.context.clone();
+                ToolResult::success(json!({
+                    "executed": true,
+                    "target": input.arguments["target"].clone()
+                }))
+            }
+        }
+
+        fn resolve_pending_review(
+            manager: Arc<ReviewManager>,
+            response: ReviewResponse,
+        ) -> tokio::task::JoinHandle<ReviewRequestId> {
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    let pending = manager.list_pending(None, Some(1)).await.unwrap();
+                    if let Some(review) = pending.first() {
+                        assert_eq!(review.node_id.as_deref(), Some("tool:sensitive_action"));
+                        manager
+                            .resolve_review(&review.id, response, "tester".to_string())
+                            .await
+                            .unwrap();
+                        return review.id.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("expected a pending tool review");
+            })
+        }
+
+        #[tokio::test]
+        async fn execute_with_review_requests_approval_for_confirmation_tool_and_forwards_context()
+        {
+            let manager = review_manager();
+            let handler = Arc::new(ToolReviewHandler::new(manager.clone()));
+            let mut registry = SimpleToolRegistry::new().with_review_manager(handler.clone());
+            let tool = ConfirmationTool::new();
+            registry.register(tool.clone().into_dynamic()).unwrap();
+
+            let resolver = resolve_pending_review(
+                manager,
+                ReviewResponse::Approved {
+                    comment: Some("approved".to_string()),
+                },
+            );
+
+            let tool_ctx = ToolContext::new()
+                .with_tenant("tenant-1")
+                .with_tool_call("call-42")
+                .with_permission("data:write");
+            let input =
+                ToolInput::from_json(json!({"target": "row-7"})).with_context(tool_ctx.clone());
+            let result = registry
+                .execute_with_review(
+                    "sensitive_action",
+                    input,
+                    &AgentContext::new("test"),
+                    "exec-1",
+                )
+                .await
+                .unwrap();
+            resolver.await.unwrap();
+
+            assert_eq!(result["executed"], true);
+            assert_eq!(result["target"], "row-7");
+            assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+            let seen = tool.seen_context.lock().unwrap().clone().unwrap();
+            assert_eq!(seen.tenant_id.as_deref(), Some("tenant-1"));
+            assert_eq!(seen.tool_call_id.as_deref(), Some("call-42"));
+            let input_seen = tool.seen_input_context.lock().unwrap().clone().unwrap();
+            assert_eq!(input_seen.tool_call_id.as_deref(), Some("call-42"));
+        }
+
+        #[tokio::test]
+        async fn execute_with_review_blocks_rejected_tool_call() {
+            let manager = review_manager();
+            let handler = Arc::new(ToolReviewHandler::new(manager.clone()));
+            let mut registry = SimpleToolRegistry::new().with_review_manager(handler);
+            let tool = ConfirmationTool::new();
+            registry.register(tool.clone().into_dynamic()).unwrap();
+
+            let resolver = resolve_pending_review(
+                manager,
+                ReviewResponse::Rejected {
+                    reason: "unsafe write".to_string(),
+                    comment: None,
+                },
+            );
+
+            let err = registry
+                .execute_with_review(
+                    "sensitive_action",
+                    ToolInput::from_json(json!({"target": "row-7"})),
+                    &AgentContext::new("test"),
+                    "exec-2",
+                )
+                .await
+                .unwrap_err();
+            resolver.await.unwrap();
+            assert!(
+                err.to_string().contains("unsafe write"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn execute_with_review_skips_review_for_non_confirmation_tool() {
+            let manager = review_manager();
+            let handler = Arc::new(ToolReviewHandler::new(manager.clone()));
+            let mut registry = SimpleToolRegistry::new().with_review_manager(handler);
+            registry.register(EchoTool.into_dynamic()).unwrap();
+
+            let result = registry
+                .execute_with_review(
+                    "echo",
+                    ToolInput::from_json(json!({"message": "no review"})),
+                    &AgentContext::new("test"),
+                    "exec-3",
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.as_str(), Some("no review"));
+            assert!(
+                manager
+                    .list_pending(None, Some(10))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        #[tokio::test]
+        async fn execute_with_review_without_context_keeps_legacy_execute_path() {
+            let manager = review_manager();
+            let handler = Arc::new(ToolReviewHandler::new(manager.clone()));
+            let mut registry = SimpleToolRegistry::new().with_review_manager(handler);
+            let tool = ConfirmationTool::new();
+            registry.register(tool.clone().into_dynamic()).unwrap();
+
+            let resolver =
+                resolve_pending_review(manager, ReviewResponse::Approved { comment: None });
+            let result = registry
+                .execute_with_review(
+                    "sensitive_action",
+                    ToolInput::from_json(json!({"target": "row-8"})),
+                    &AgentContext::new("test"),
+                    "exec-4",
+                )
+                .await
+                .unwrap();
+            resolver.await.unwrap();
+            assert_eq!(result["via"], "legacy");
+            assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+            assert!(tool.seen_context.lock().unwrap().is_none());
+        }
     }
 }

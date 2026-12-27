@@ -155,11 +155,9 @@ impl ExecutionPlan {
         let mut groups: Vec<Vec<PlannedStep>> = Vec::new();
 
         while !pending.is_empty() {
-            let (ready, blocked): (Vec<_>, Vec<_>) = pending.into_iter().partition(|step| {
-                step.dependencies
-                    .iter()
-                    .all(|dep| completed.contains(dep))
-            });
+            let (ready, blocked): (Vec<_>, Vec<_>) = pending
+                .into_iter()
+                .partition(|step| step.dependencies.iter().all(|dep| completed.contains(dep)));
 
             if ready.is_empty() {
                 return Err(AgentError::ValidationFailed(
@@ -212,7 +210,11 @@ mod tests {
     fn topological_groups_linear_chain() {
         let plan = ExecutionPlan {
             goal: "test".to_string(),
-            steps: vec![make_step("a", &[]), make_step("b", &["a"]), make_step("c", &["b"])],
+            steps: vec![
+                make_step("a", &[]),
+                make_step("b", &["a"]),
+                make_step("c", &["b"]),
+            ],
         };
 
         let groups = plan.topological_groups().unwrap();

@@ -183,6 +183,21 @@ pub enum GatewayError {
     /// Upload rejected because the file exceeds the configured size limit.
     #[error("Payload too large: {0}")]
     PayloadTooLarge(String),
+
+    /// Enterprise domain error (identity, pricing, credits, billing, payments).
+    #[cfg(feature = "enterprise")]
+    #[error("Enterprise error: {0}")]
+    Enterprise(#[from] mofa_kernel::enterprise::EnterpriseError),
+
+    /// Durable workflow runtime error.
+    #[cfg(feature = "enterprise")]
+    #[error("Workflow error: {0}")]
+    Workflow(#[from] mofa_kernel::workflow::WorkflowRuntimeError),
+
+    /// Tenant data source / SQL execution error.
+    #[cfg(feature = "enterprise")]
+    #[error("Data source error: {0}")]
+    DataSource(#[from] mofa_kernel::data::DataError),
 }
 
 /// Result type for control plane operations.
@@ -207,6 +222,58 @@ impl From<std::io::Error> for ControlPlaneError {
 // ─────────────────────────────────────────────────────────────────────────────
 // Axum integration: convert GatewayError to HTTP responses
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[cfg(feature = "enterprise")]
+fn enterprise_error_status(err: &mofa_kernel::enterprise::EnterpriseError) -> StatusCode {
+    use mofa_kernel::enterprise::EnterpriseError;
+    match err {
+        EnterpriseError::NotFound(_) => StatusCode::NOT_FOUND,
+        EnterpriseError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+        EnterpriseError::AlreadyExists(_) | EnterpriseError::IdempotencyConflict(_) => {
+            StatusCode::CONFLICT
+        }
+        EnterpriseError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+        EnterpriseError::Forbidden(_) | EnterpriseError::BudgetExceeded(_) => StatusCode::FORBIDDEN,
+        EnterpriseError::InsufficientCredits { .. } => StatusCode::PAYMENT_REQUIRED,
+        EnterpriseError::PriceNotFound { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        EnterpriseError::Payment(_) => StatusCode::BAD_GATEWAY,
+        EnterpriseError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+#[cfg(feature = "enterprise")]
+fn workflow_error_status(err: &mofa_kernel::workflow::WorkflowRuntimeError) -> StatusCode {
+    use mofa_kernel::workflow::WorkflowRuntimeError;
+    match err {
+        WorkflowRuntimeError::NotFound(_) => StatusCode::NOT_FOUND,
+        WorkflowRuntimeError::InvalidInput(_) | WorkflowRuntimeError::Validation(_) => {
+            StatusCode::BAD_REQUEST
+        }
+        WorkflowRuntimeError::Conflict(_) => StatusCode::CONFLICT,
+        WorkflowRuntimeError::Execution(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        WorkflowRuntimeError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
+        WorkflowRuntimeError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+#[cfg(feature = "enterprise")]
+fn data_error_status(err: &mofa_kernel::data::DataError) -> StatusCode {
+    use mofa_kernel::data::DataError;
+    match err {
+        DataError::NotFound(_) => StatusCode::NOT_FOUND,
+        DataError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+        DataError::Forbidden(_) | DataError::ReadOnly(_) => StatusCode::FORBIDDEN,
+        DataError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+        DataError::QueryFailed(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        DataError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+        DataError::Conflict(_) => StatusCode::CONFLICT,
+        DataError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
+        DataError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
 
 #[derive(Serialize)]
 struct ErrorResponse {
@@ -234,6 +301,12 @@ impl IntoResponse for GatewayError {
             GatewayError::S3Error(_) => StatusCode::BAD_GATEWAY,
             GatewayError::NotConfigured(_) => StatusCode::NOT_IMPLEMENTED,
             GatewayError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            #[cfg(feature = "enterprise")]
+            GatewayError::Enterprise(ref err) => enterprise_error_status(err),
+            #[cfg(feature = "enterprise")]
+            GatewayError::Workflow(ref err) => workflow_error_status(err),
+            #[cfg(feature = "enterprise")]
+            GatewayError::DataSource(ref err) => data_error_status(err),
         };
 
         let body = Json(ErrorResponse {

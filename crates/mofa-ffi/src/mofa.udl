@@ -136,6 +136,24 @@ dictionary FfiToolResult {
     string? error;
 };
 
+// Governance context carried across the FFI boundary for a tool call.
+// Mirrors the kernel `ToolContext` fields without serializing Rust-only state.
+dictionary FfiToolContext {
+    string? tenant_id;
+    string? user_id;
+    string? session_id;
+    string? task_id;
+    string? agent_id;
+    string? run_id;
+    string? node_id;
+    string? tool_call_id;
+    sequence<string> permissions;
+    string? approval_status;
+    string? idempotency_key;
+    u64? timeout_ms;
+    string? metadata_json;
+};
+
 // Callback interface for foreign-language tool implementations.
 // Implement this in Python, Java, Swift, or Kotlin to define custom tools
 // that agents can invoke.
@@ -144,6 +162,18 @@ callback interface FfiToolCallback {
     string description();
     string parameters_schema_json();
     FfiToolResult execute(string arguments_json);
+};
+
+// Callback interface for foreign-language tools that consume the governance
+// context propagated through ToolRegistry.execute_tool_with_context.
+callback interface FfiContextToolCallback {
+    string name();
+    string description();
+    string parameters_schema_json();
+    FfiToolResult execute_with_context(
+        string arguments_json,
+        FfiToolContext context
+    );
 };
 
 // ============================================================================
@@ -312,6 +342,11 @@ interface ToolRegistry {
     [Throws=MoFaError]
     void register_tool(FfiToolCallback tool);
 
+    // Register a foreign-language tool whose callback receives the governance
+    // context passed to execute_tool_with_context.
+    [Throws=MoFaError]
+    void register_tool_with_context(FfiContextToolCallback tool);
+
     // Unregister a tool by name
     [Throws=MoFaError]
     boolean unregister_tool(string name);
@@ -331,4 +366,83 @@ interface ToolRegistry {
     // Execute a tool by name with JSON arguments
     [Throws=MoFaError]
     FfiToolResult execute_tool(string name, string arguments_json);
+
+    // Execute a tool by name with JSON arguments under a governance context.
+    // Context-aware callbacks registered via register_tool_with_context receive
+    // the full FfiToolContext; legacy FfiToolCallback implementations keep
+    // their existing arguments-only execute signature.
+    [Throws=MoFaError]
+    FfiToolResult execute_tool_with_context(
+        string name,
+        string arguments_json,
+        FfiToolContext context
+    );
+};
+
+// ============================================================================
+// Workflow Runtime Interface
+// ============================================================================
+
+// Durable workflow definition, version and run management backed by PostgreSQL.
+// All JSON-valued methods accept/return serialized JSON payloads.
+interface WorkflowRuntimeService {
+    // Connect to a PostgreSQL database (optionally scoped to a schema) and bind
+    // the service to one tenant.
+    [Throws=MoFaError, Name=new_postgres]
+    constructor(string database_url, string? schema, string tenant_id);
+
+    // Save (create or replace) a workflow definition and activate its version.
+    [Throws=MoFaError]
+    string save_definition(string definition_json);
+
+    // List latest definitions for the tenant as a JSON array.
+    [Throws=MoFaError]
+    string list_definitions();
+
+    // Get the active definition for a workflow (or a specific version).
+    [Throws=MoFaError]
+    string get_definition(string workflow_id, string? version);
+
+    // List all versions of a workflow as a JSON array.
+    [Throws=MoFaError]
+    string list_versions(string workflow_id);
+
+    // Activate a stored version for future runs.
+    [Throws=MoFaError]
+    string activate_version(string workflow_id, string version);
+
+    // Start a run (synchronously when wait is true) and return run result JSON.
+    [Throws=MoFaError]
+    string start_run(
+        string workflow_id,
+        string input_json,
+        string? version,
+        string? idempotency_key,
+        boolean wait
+    );
+
+    // Fetch a run by ID as JSON.
+    [Throws=MoFaError]
+    string get_run(string run_id);
+
+    // Cancel a run and return the updated run JSON.
+    [Throws=MoFaError]
+    string cancel_run(string run_id);
+
+    // Resume a paused run with external input JSON.
+    [Throws=MoFaError]
+    string resume_run(string run_id, string? node_id, string input_json);
+
+    // Replay a terminal run and return replay result JSON.
+    [Throws=MoFaError]
+    string replay_run(
+        string run_id,
+        string? version,
+        string? idempotency_key,
+        boolean wait
+    );
+
+    // List events for a run after a sequence cursor as a JSON array.
+    [Throws=MoFaError]
+    string list_events(string run_id, i64 after_seq, i32 limit);
 };

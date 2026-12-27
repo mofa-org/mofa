@@ -134,14 +134,22 @@ mod with_mcp_feature {
     }
 
     #[tokio::test]
-    async fn client_manager_http_transport_returns_err() {
+    async fn client_manager_http_transport_connection_error() {
         let mut mgr = McpClientManager::new();
-        let config = McpServerConfig::http("http-server", "http://localhost:9999/mcp");
+        // Port 1 is closed: HTTP transport is now supported and fails at
+        // session initialization rather than with "not yet supported".
+        let config = McpServerConfig::http("http-server", "http://127.0.0.1:1/mcp");
         let result = mgr.connect(config).await;
         assert!(
             result.is_err(),
-            "HTTP transport is not yet supported and must return an error"
+            "unreachable HTTP server must return an error"
         );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("http-server"),
+            "error message should name the server: {msg}"
+        );
+        assert!(!mgr.is_connected("http-server"));
     }
 
     #[tokio::test]

@@ -231,6 +231,11 @@ pub use types::{
 pub use components::{
     context_compressor::{CompressionStrategy, ContextCompressor},
     coordinator::{CoordinationPattern, Coordinator},
+    governance::{
+        CompensationHandler, IdempotencyAcquire, IdempotencyRecord, IdempotencyStatus, OutboxEntry,
+        OutboxStatus, OutboxStore, ToolApprovalDecision, ToolApprovalProvider, ToolApprovalRequest,
+        ToolApprovalStatus, ToolContext, ToolIdempotencyStore,
+    },
     mcp::{McpClient, McpServerConfig, McpServerInfo, McpToolInfo, McpTransportConfig},
     memory::{Embedder, Memory, MemoryItem, MemoryStats, MemoryValue, Message, MessageRole},
     reasoner::{Reasoner, ReasoningResult},
@@ -256,6 +261,7 @@ pub mod prelude {
     pub use super::capabilities::{
         AgentCapabilities, AgentCapabilitiesBuilder, AgentRequirements, ReasoningStrategy,
     };
+    pub use super::components::governance::{ToolApprovalStatus, ToolContext};
     pub use super::context::{AgentContext, AgentEvent, ContextConfig};
     pub use super::core::{
         // MoFAAgent - 统一的 Agent 接口

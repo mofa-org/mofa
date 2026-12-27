@@ -10,9 +10,17 @@ use tower_http::trace::TraceLayer;
 use tracing::info;
 
 use crate::handlers::{agents_router, chat_router, health_router, openai_router};
+#[cfg(feature = "enterprise")]
+use crate::handlers::{enterprise_router, workflow_router};
 use crate::inference_bridge::InferenceBridge;
 use crate::middleware::RateLimiter;
 use crate::state::AppState;
+#[cfg(feature = "enterprise")]
+use mofa_foundation::data::PostgresDataSourceService;
+#[cfg(feature = "enterprise")]
+use mofa_foundation::enterprise::EnterpriseServices;
+#[cfg(feature = "enterprise")]
+use mofa_foundation::workflow::WorkflowRuntime;
 use mofa_kernel::ObjectStore;
 use mofa_runtime::agent::registry::AgentRegistry;
 
@@ -126,6 +134,15 @@ pub struct GatewayServer {
     s3: Option<Arc<dyn ObjectStore>>,
     #[cfg(feature = "socketio")]
     socket_io: Option<(Arc<AgentBus>, SocketIoConfig)>,
+    /// Optional enterprise billing services mounted under `/api/v1`.
+    #[cfg(feature = "enterprise")]
+    enterprise: Option<Arc<EnterpriseServices>>,
+    /// Optional durable workflow runtime.
+    #[cfg(feature = "enterprise")]
+    workflow: Option<Arc<WorkflowRuntime>>,
+    /// Optional tenant-scoped data source service.
+    #[cfg(feature = "enterprise")]
+    data_sources: Option<Arc<PostgresDataSourceService>>,
 }
 
 impl GatewayServer {
@@ -138,6 +155,12 @@ impl GatewayServer {
             s3: None,
             #[cfg(feature = "socketio")]
             socket_io: None,
+            #[cfg(feature = "enterprise")]
+            enterprise: None,
+            #[cfg(feature = "enterprise")]
+            workflow: None,
+            #[cfg(feature = "enterprise")]
+            data_sources: None,
         }
     }
 
@@ -154,7 +177,36 @@ impl GatewayServer {
             s3: None,
             #[cfg(feature = "socketio")]
             socket_io: None,
+            #[cfg(feature = "enterprise")]
+            enterprise: None,
+            #[cfg(feature = "enterprise")]
+            workflow: None,
+            #[cfg(feature = "enterprise")]
+            data_sources: None,
         }
+    }
+
+    /// Attach enterprise billing services (identity, pricing, credits,
+    /// budgets, plans, statements, recharge and payment webhooks).
+    #[cfg(feature = "enterprise")]
+    pub fn with_enterprise(mut self, services: Arc<EnterpriseServices>) -> Self {
+        self.enterprise = Some(services);
+        self
+    }
+
+    /// Attach the durable workflow runtime exposed under `/api/v1/workflows`.
+    #[cfg(feature = "enterprise")]
+    pub fn with_workflow(mut self, runtime: Arc<WorkflowRuntime>) -> Self {
+        self.workflow = Some(runtime);
+        self
+    }
+
+    /// Attach the tenant-scoped data source service exposed under
+    /// `/api/v1/data-sources`.
+    #[cfg(feature = "enterprise")]
+    pub fn with_data_sources(mut self, service: Arc<PostgresDataSourceService>) -> Self {
+        self.data_sources = Some(service);
+        self
     }
 
     /// Attach a pre-initialised object store for the `/api/v1/files` endpoints.
@@ -199,6 +251,24 @@ impl GatewayServer {
             state = state.with_max_upload_bytes(max_bytes);
         }
 
+        #[cfg(feature = "enterprise")]
+        if let Some(enterprise) = &self.enterprise {
+            state = state.with_enterprise(enterprise.clone());
+        }
+        #[cfg(feature = "enterprise")]
+        if let Some(workflow) = &self.workflow {
+            if let Some(data_sources) = &self.data_sources {
+                workflow
+                    .engine()
+                    .set_sql_executor_sync(data_sources.clone());
+            }
+            state = state.with_workflow(workflow.clone());
+        }
+        #[cfg(feature = "enterprise")]
+        if let Some(data_sources) = &self.data_sources {
+            state = state.with_data_sources(data_sources.clone());
+        }
+
         // Spawn background GC task for rate-limiter entries
         let gc_limiter = rate_limiter.clone();
         tokio::spawn(async move {
@@ -222,7 +292,21 @@ impl GatewayServer {
                 .merge(agents_router())
                 .merge(chat_router())
                 .merge(files_router())
-                .with_state(state);
+                .with_state(state.clone());
+            // The OpenAPI document needs no state or authentication.
+            router = router.merge(crate::openapi::openapi_router());
+            #[cfg(feature = "enterprise")]
+            if self.enterprise.is_some() {
+                // Merge the enterprise router using a cloned state handle so
+                // the Socket.IO layer stays intact.
+                let enterprise_routes = enterprise_router().with_state(state.clone());
+                router = router.merge(enterprise_routes);
+            }
+            #[cfg(feature = "enterprise")]
+            {
+                let workflow_routes = workflow_router().with_state(state.clone());
+                router = router.merge(workflow_routes);
+            }
             router = router.layer(sio_layer);
 
             // Add OpenAI router if inference bridge is configured
@@ -256,7 +340,19 @@ impl GatewayServer {
             .merge(agents_router())
             .merge(chat_router())
             .merge(files_router())
-            .with_state(state);
+            .with_state(state.clone());
+        // The OpenAPI document needs no state or authentication.
+        router = router.merge(crate::openapi::openapi_router());
+        #[cfg(feature = "enterprise")]
+        if self.enterprise.is_some() {
+            let enterprise_routes = enterprise_router().with_state(state.clone());
+            router = router.merge(enterprise_routes);
+        }
+        #[cfg(feature = "enterprise")]
+        {
+            let workflow_routes = workflow_router().with_state(state.clone());
+            router = router.merge(workflow_routes);
+        }
 
         // Add OpenAI router if inference bridge is configured
         if let Some(ref orch_config) = self.orchestrator_config {

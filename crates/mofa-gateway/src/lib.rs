@@ -71,6 +71,8 @@
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]
+// The OpenAPI document is built from deeply nested `serde_json::json!` trees.
+#![recursion_limit = "512"]
 
 pub mod consensus;
 pub mod control_plane;
@@ -80,6 +82,7 @@ pub mod handlers;
 pub mod inference_bridge;
 pub mod middleware;
 pub mod observability;
+pub mod openapi;
 pub mod proxy;
 pub mod server;
 pub mod state;
@@ -107,5 +110,7 @@ pub use control_plane::{ControlPlane, ControlPlaneConfig};
 pub use error::{ControlPlaneError, GatewayError, GatewayResult};
 pub use gateway::{Gateway, GatewayConfig};
 pub use inference_bridge::{ChatCompletionRequest, ChatCompletionResponse, InferenceBridge};
+#[cfg(feature = "enterprise")]
+pub use mofa_foundation::enterprise::EnterpriseServices;
 pub use server::{GatewayServer, ServerConfig};
 pub use types::*;

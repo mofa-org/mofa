@@ -240,6 +240,14 @@ impl ApiCallStore for InMemoryStore {
         let mut result: Vec<LLMApiCall> = api_calls
             .values()
             .filter(|call| {
+                // 租户过滤
+                // Tenant filtering
+                if let Some(tenant_id) = filter.tenant_id
+                    && call.tenant_id != tenant_id
+                {
+                    return false;
+                }
+
                 // 用户过滤
                 // User filtering
                 if let Some(user_id) = filter.user_id

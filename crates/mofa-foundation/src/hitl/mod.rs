@@ -4,6 +4,7 @@
 //! review policies, notifications, rate limiting, and multi-tenancy support.
 
 pub mod analytics;
+pub mod approval;
 pub mod audit;
 pub mod error;
 pub mod manager;
@@ -19,6 +20,7 @@ pub mod api;
 pub mod handlers;
 
 pub use analytics::{ReviewAnalytics, ReviewMetrics, ReviewerMetrics, TimeSeriesPoint};
+pub use approval::HitlToolApprovalProvider;
 pub use audit::{AuditStore, AuditStoreError, InMemoryAuditStore};
 pub use error::FoundationHitlError;
 pub use manager::{ReviewManager, ReviewManagerConfig};

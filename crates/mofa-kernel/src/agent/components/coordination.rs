@@ -579,11 +579,7 @@ impl HandoffPacket {
 
     /// 为子 Agent 创建转发数据包（保留 trace 链路）
     /// Build a forwarded packet for a child agent, preserving the trace chain.
-    pub fn forward_to(
-        &self,
-        receiver_id: impl Into<String>,
-        task: TaskDescription,
-    ) -> Self {
+    pub fn forward_to(&self, receiver_id: impl Into<String>, task: TaskDescription) -> Self {
         let mut chain = self.spawn_chain.clone();
         chain.push(self.receiver_id.clone());
 
@@ -941,7 +937,10 @@ mod tests {
         let forwarded = packet.forward_to("agent-b", task);
         assert_eq!(forwarded.spawn_depth, 1);
         assert_eq!(forwarded.spawn_chain, vec!["orchestrator", "agent-a"]);
-        assert_eq!(forwarded.trace_context.trace_id, packet.trace_context.trace_id);
+        assert_eq!(
+            forwarded.trace_context.trace_id,
+            packet.trace_context.trace_id
+        );
     }
 
     #[test]
@@ -957,8 +956,14 @@ mod tests {
     fn governance_config_defaults_are_safe() {
         let cfg = GovernanceConfig::default();
         assert_eq!(cfg.max_spawn_depth, 8);
-        assert!(cfg.require_handoff_events, "observability must be on by default");
-        assert!(!cfg.allow_global_memory_writes, "global writes off by default");
+        assert!(
+            cfg.require_handoff_events,
+            "observability must be on by default"
+        );
+        assert!(
+            !cfg.allow_global_memory_writes,
+            "global writes off by default"
+        );
         assert!(cfg.retry_policy.jitter, "jitter must be on by default");
     }
 
@@ -974,4 +979,3 @@ mod tests {
         assert!(msg.contains("8"), "message should contain max depth");
     }
 }
-

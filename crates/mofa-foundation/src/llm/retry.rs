@@ -5,6 +5,7 @@
 
 use super::provider::LLMProvider;
 use super::types::*;
+use crate::schema_validator::SchemaValidator;
 use std::sync::Arc;
 use tracing::Instrument;
 use tracing::{debug, info, warn};
@@ -120,18 +121,24 @@ impl RetryExecutor {
         request: &ChatCompletionRequest,
         response: &ChatCompletionResponse,
     ) -> Option<JSONValidationError> {
-        // Check if JSON mode is enabled
-        let is_json_mode = request
-            .response_format
-            .as_ref()
-            .map(|rf| rf.format_type == "json_object" || rf.format_type == "json_schema")
-            .unwrap_or(false);
-
+        let response_format = request.response_format.as_ref()?;
+        let is_json_mode = response_format.format_type == "json_object"
+            || response_format.format_type == "json_schema";
         if !is_json_mode {
             return None;
         }
 
-        let content = response.content()?;
+        let expected_schema = response_format.json_schema.clone();
+        let content = match response.content() {
+            Some(content) => content,
+            None => {
+                return Some(JSONValidationError {
+                    raw_content: String::new(),
+                    parse_error: "response contained no content".to_string(),
+                    expected_schema,
+                });
+            }
+        };
         let trimmed = content.trim();
 
         // Handle markdown code blocks: ```json ... ```
@@ -151,16 +158,28 @@ impl RetryExecutor {
             trimmed
         };
 
-        // Try to parse as JSON
+        if response_format.format_type == "json_schema" {
+            let validation_error = match expected_schema.as_ref() {
+                Some(schema) => match SchemaValidator::from_value(schema) {
+                    Ok(validator) => validator.validate(content_to_parse).err(),
+                    Err(e) => Some(format!("invalid response JSON Schema: {}", e)),
+                },
+                None => Some("json_schema response format is missing schema".to_string()),
+            };
+            return validation_error.map(|parse_error| JSONValidationError {
+                raw_content: content.to_string(),
+                parse_error,
+                expected_schema,
+            });
+        }
+
+        // Try to parse as JSON (json_object mode)
         match serde_json::from_str::<serde_json::Value>(content_to_parse) {
             Ok(_) => None,
             Err(e) => Some(JSONValidationError {
                 raw_content: content.to_string(),
                 parse_error: e.to_string(),
-                expected_schema: request
-                    .response_format
-                    .as_ref()
-                    .and_then(|rf| rf.json_schema.clone()),
+                expected_schema,
             }),
         }
     }
@@ -366,5 +385,68 @@ mod tests {
         let system_content = modified_request.messages[0].text_content().unwrap();
         assert!(system_content.contains("RETRY CONTEXT"));
         assert!(system_content.contains("Invalid JSON"));
+    }
+
+    fn create_json_schema_request() -> ChatCompletionRequest {
+        let mut request = ChatCompletionRequest::new("test-model");
+        request
+            .messages
+            .push(ChatMessage::user("Return structured JSON"));
+        request.response_format = Some(ResponseFormat::json_schema(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string" },
+                "score": { "type": "integer", "minimum": 0 }
+            },
+            "required": ["status", "score"],
+            "additionalProperties": false
+        })));
+        request
+    }
+
+    #[tokio::test]
+    async fn test_json_schema_validation_failure_retries() {
+        let provider = Arc::new(MockProvider::new(vec![
+            // Parses as JSON but violates the schema (missing score).
+            Ok(create_json_response(r#"{"status": "ok"}"#)),
+            // Still violates type constraints.
+            Ok(create_json_response(r#"{"status": "ok", "score": -5}"#)),
+            Ok(create_json_response(r#"{"status": "ok", "score": 10}"#)),
+        ]));
+
+        let policy = LLMRetryPolicy::with_max_attempts(3)
+            .with_backoff(BackoffStrategy::Fixed { delay_ms: 0 });
+        let executor = RetryExecutor::new(provider, policy);
+        let result = executor.chat(create_json_schema_request()).await.unwrap();
+        assert_eq!(
+            result.content().unwrap(),
+            r#"{"status": "ok", "score": 10}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn test_json_schema_validation_exhausted_returns_serialization_error() {
+        let provider = Arc::new(MockProvider::new(vec![
+            Ok(create_json_response(r#"{"status": "ok"}"#)),
+            Ok(create_json_response(r#"{"status": "ok"}"#)),
+        ]));
+        let policy = LLMRetryPolicy::with_max_attempts(2)
+            .with_backoff(BackoffStrategy::Fixed { delay_ms: 0 });
+        let executor = RetryExecutor::new(provider, policy);
+        let err = executor
+            .chat(create_json_schema_request())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LLMError::SerializationError(_)));
+    }
+
+    #[tokio::test]
+    async fn test_json_schema_accepts_markdown_wrapped_valid_payload() {
+        let provider = Arc::new(MockProvider::new(vec![Ok(create_json_response(
+            "```json\n{\"status\": \"ok\", \"score\": 7}\n```",
+        ))]));
+        let executor = RetryExecutor::new(provider, LLMRetryPolicy::no_retry());
+        let result = executor.chat(create_json_schema_request()).await.unwrap();
+        assert!(result.content().unwrap().contains("\"score\": 7"));
     }
 }

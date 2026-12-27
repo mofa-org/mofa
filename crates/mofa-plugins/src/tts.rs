@@ -126,7 +126,7 @@ pub trait TTSEngine: Send + Sync {
     /// Get as Any for downcasting to engine-specific types
     ///
     /// This allows accessing engine-specific methods like stream_receiver()
-        fn as_any(&self) -> &dyn std::any::Any;
+    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 // ============================================================================

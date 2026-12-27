@@ -96,6 +96,92 @@ impl McpClientManager {
     pub fn into_shared(self) -> Arc<RwLock<Self>> {
         Arc::new(RwLock::new(self))
     }
+
+    /// Build the rmcp client info advertised during initialization.
+    fn client_info() -> ClientInfo {
+        ClientInfo {
+            meta: None,
+            protocol_version: Default::default(),
+            capabilities: ClientCapabilities::default(),
+            client_info: Implementation {
+                name: "mofa-agent".to_string(),
+                version: "0.1.0".to_string(),
+                title: None,
+                description: None,
+                icons: None,
+                website_url: None,
+            },
+        }
+    }
+
+    fn ensure_not_connected(&self, server_name: &str) -> AgentResult<()> {
+        if self.connections.contains_key(server_name) {
+            return Err(AgentError::ConfigError(format!(
+                "MCP server '{}' is already connected",
+                server_name
+            )));
+        }
+        Ok(())
+    }
+
+    fn insert_connection(
+        &mut self,
+        config: McpServerConfig,
+        service: RunningService<RoleClient, ClientInfo>,
+    ) {
+        let server_name = config.name.clone();
+        tracing::info!("Connected to MCP server '{}'", server_name);
+        self.connections
+            .insert(server_name, McpConnection { service, config });
+    }
+
+    /// Connect to an HTTP MCP server using an injected [`StreamableHttpClient`].
+    ///
+    /// This is primarily useful for tests and custom transports (proxies,
+    /// auth-signing clients, or in-process mock servers). The `config` must use
+    /// [`McpTransportConfig::Http`] for its transport.
+    ///
+    /// [`StreamableHttpClient`]: rmcp::transport::streamable_http_client::StreamableHttpClient
+    pub async fn connect_http_with_client<C>(
+        &mut self,
+        config: McpServerConfig,
+        client: C,
+    ) -> AgentResult<()>
+    where
+        C: rmcp::transport::streamable_http_client::StreamableHttpClient + 'static,
+    {
+        use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+
+        let server_name = config.name.clone();
+        self.ensure_not_connected(&server_name)?;
+
+        let url = match &config.transport {
+            McpTransportConfig::Http { url } => url.clone(),
+            _ => {
+                return Err(AgentError::ConfigError(format!(
+                    "MCP server '{}' is not configured for HTTP transport",
+                    server_name
+                )));
+            }
+        };
+
+        tracing::info!("Connecting to HTTP MCP server '{}'...", server_name);
+
+        let transport = rmcp::transport::StreamableHttpClientTransport::with_client(
+            client,
+            StreamableHttpClientTransportConfig::with_uri(url),
+        );
+
+        let service = Self::client_info().serve(transport).await.map_err(|e| {
+            AgentError::InitializationFailed(format!(
+                "Failed to initialize MCP HTTP session with '{}': {}",
+                server_name, e
+            ))
+        })?;
+
+        self.insert_connection(config, service);
+        Ok(())
+    }
 }
 
 impl Default for McpClientManager {
@@ -108,16 +194,11 @@ impl Default for McpClientManager {
 impl McpClient for McpClientManager {
     async fn connect(&mut self, config: McpServerConfig) -> AgentResult<()> {
         let server_name = config.name.clone();
-
-        if self.connections.contains_key(&server_name) {
-            return Err(AgentError::ConfigError(format!(
-                "MCP server '{}' is already connected",
-                server_name
-            )));
-        }
+        self.ensure_not_connected(&server_name)?;
 
         tracing::info!("Connecting to MCP server '{}'...", server_name);
 
+        let client_info = Self::client_info();
         let service = match &config.transport {
             McpTransportConfig::Stdio { command, args, env } => {
                 let mut cmd = Command::new(command);
@@ -133,20 +214,6 @@ impl McpClient for McpClientManager {
                     ))
                 })?;
 
-                let client_info = ClientInfo {
-                    meta: None,
-                    protocol_version: Default::default(),
-                    capabilities: ClientCapabilities::default(),
-                    client_info: Implementation {
-                        name: "mofa-agent".to_string(),
-                        version: "0.1.0".to_string(),
-                        title: None,
-                        description: None,
-                        icons: None,
-                        website_url: None,
-                    },
-                };
-
                 client_info.serve(transport).await.map_err(|e| {
                     AgentError::InitializationFailed(format!(
                         "Failed to initialize MCP session with '{}': {}",
@@ -154,13 +221,16 @@ impl McpClient for McpClientManager {
                     ))
                 })?
             }
-            McpTransportConfig::Http { url: _ } => {
-                // HTTP/SSE transport requires the `transport-streamable-http-client-reqwest` feature
-                // which is not included by default. For now, return an error.
-                // HTTP/SSE 传输需要 `transport-streamable-http-client-reqwest` 特性，目前尚未默认包含。
-                return Err(AgentError::ConfigError(
-                    "HTTP transport is not yet supported. Use Stdio transport instead.".to_string(),
-                ));
+            McpTransportConfig::Http { url } => {
+                let transport =
+                    rmcp::transport::StreamableHttpClientTransport::from_uri(url.clone());
+
+                client_info.serve(transport).await.map_err(|e| {
+                    AgentError::InitializationFailed(format!(
+                        "Failed to initialize MCP HTTP session with '{}': {}",
+                        server_name, e
+                    ))
+                })?
             }
             _ => {
                 return Err(AgentError::ConfigError(format!(
@@ -170,11 +240,7 @@ impl McpClient for McpClientManager {
             }
         };
 
-        tracing::info!("Connected to MCP server '{}'", server_name);
-
-        self.connections
-            .insert(server_name, McpConnection { service, config });
-
+        self.insert_connection(config, service);
         Ok(())
     }
 
@@ -345,20 +411,181 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[derive(Debug, Default)]
+    struct MockHttpError(String);
+
+    impl std::fmt::Display for MockHttpError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "mock http error: {}", self.0)
+        }
+    }
+
+    impl std::error::Error for MockHttpError {}
+
+    /// Mock Streamable HTTP client that performs a successful MCP initialize
+    /// handshake entirely in-memory and records every request sent.
+    #[derive(Clone, Default)]
+    struct MockHttpClient {
+        calls: Arc<std::sync::Mutex<Vec<(Arc<str>, Option<String>)>>>,
+    }
+
+    impl MockHttpClient {
+        fn calls(&self) -> Vec<(Arc<str>, Option<String>)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl rmcp::transport::streamable_http_client::StreamableHttpClient for MockHttpClient {
+        type Error = MockHttpError;
+
+        async fn post_message(
+            &self,
+            uri: Arc<str>,
+            message: rmcp::model::ClientJsonRpcMessage,
+            _session_id: Option<Arc<str>>,
+            _auth_header: Option<String>,
+            _custom_headers: HashMap<reqwest::header::HeaderName, reqwest::header::HeaderValue>,
+        ) -> Result<
+            rmcp::transport::streamable_http_client::StreamableHttpPostResponse,
+            rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>,
+        > {
+            let value = serde_json::to_value(&message).map_err(|e| {
+                rmcp::transport::streamable_http_client::StreamableHttpError::Client(MockHttpError(
+                    e.to_string().into(),
+                ))
+            })?;
+            let method = value
+                .get("method")
+                .and_then(|m| m.as_str())
+                .map(ToOwned::to_owned);
+            self.calls
+                .lock()
+                .unwrap()
+                .push((uri.clone(), method.clone()));
+
+            match method.as_deref() {
+                Some("initialize") => {
+                    let id = value.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "serverInfo": { "name": "mock-server", "version": "1.0.0" }
+                        }
+                    });
+                    let message: rmcp::model::ServerJsonRpcMessage =
+                        serde_json::from_value(response).map_err(|e| {
+                            rmcp::transport::streamable_http_client::StreamableHttpError::Client(
+                                MockHttpError(e.to_string().into()),
+                            )
+                        })?;
+                    Ok(
+                        rmcp::transport::streamable_http_client::StreamableHttpPostResponse::Json(
+                            message,
+                            Some("mock-session".to_string()),
+                        ),
+                    )
+                }
+                Some("notifications/initialized") => Ok(
+                    rmcp::transport::streamable_http_client::StreamableHttpPostResponse::Accepted,
+                ),
+                _ => {
+                    let id = value.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": "method not found" }
+                    });
+                    let message: rmcp::model::ServerJsonRpcMessage =
+                        serde_json::from_value(response).map_err(|e| {
+                            rmcp::transport::streamable_http_client::StreamableHttpError::Client(
+                                MockHttpError(e.to_string().into()),
+                            )
+                        })?;
+                    Ok(
+                        rmcp::transport::streamable_http_client::StreamableHttpPostResponse::Json(
+                            message,
+                            Some("mock-session".to_string()),
+                        ),
+                    )
+                }
+            }
+        }
+
+        async fn delete_session(
+            &self,
+            _uri: Arc<str>,
+            _session_id: Arc<str>,
+            _auth_header: Option<String>,
+        ) -> Result<(), rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>>
+        {
+            Ok(())
+        }
+
+        async fn get_stream(
+            &self,
+            _uri: Arc<str>,
+            _session_id: Arc<str>,
+            _last_event_id: Option<String>,
+            _auth_header: Option<String>,
+        ) -> Result<
+            futures::stream::BoxStream<'static, Result<sse_stream::Sse, sse_stream::Error>>,
+            rmcp::transport::streamable_http_client::StreamableHttpError<Self::Error>,
+        > {
+            Err(
+                rmcp::transport::streamable_http_client::StreamableHttpError::ServerDoesNotSupportSse,
+            )
+        }
+    }
+
     #[tokio::test]
-    async fn test_connect_duplicate() {
+    async fn test_connect_http_with_client_initializes_session() {
+        let client = MockHttpClient::default();
         let mut manager = McpClientManager::new();
+        let config = McpServerConfig::http("http-test", "http://127.0.0.1:1/mcp");
 
-        // We can't actually connect without a real MCP server, but we can test
-        // the duplicate detection by using a server that can't start
-        // 我们在没有真实 MCP 服务器的情况下无法实际连接，但可以通过使用无法启动的服务器测试重复检测
-        let config = McpServerConfig::stdio("test", "nonexistent-command-xyz", vec![]);
-        let _ = manager.connect(config).await; // This will fail - that's okay
+        manager
+            .connect_http_with_client(config.clone(), client.clone())
+            .await
+            .unwrap();
 
-        // Test HTTP transport error
-        // 测试 HTTP 传输错误
-        let http_config = McpServerConfig::http("http-test", "http://localhost:9999");
-        let result = manager.connect(http_config).await;
-        assert!(result.is_err()); // HTTP not yet supported
+        assert!(manager.is_connected("http-test"));
+        assert_eq!(manager.connected_servers(), vec!["http-test".to_string()]);
+        let calls = client.calls();
+        assert!(
+            calls.iter().any(|(uri, method)| {
+                uri.as_ref() == "http://127.0.0.1:1/mcp" && method.as_deref() == Some("initialize")
+            }),
+            "initialize request should be sent over HTTP transport: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(_, method)| method.as_deref() == Some("notifications/initialized")),
+            "initialized notification should be sent: {calls:?}"
+        );
+
+        let duplicate = manager
+            .connect_http_with_client(config, client.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(duplicate, AgentError::ConfigError(_)));
+        assert!(duplicate.to_string().contains("already connected"));
+    }
+
+    #[tokio::test]
+    async fn test_connect_http_with_client_rejects_non_http_config() {
+        let client = MockHttpClient::default();
+        let mut manager = McpClientManager::new();
+        let config = McpServerConfig::stdio("stdio-only", "echo", vec![]);
+
+        let err = manager
+            .connect_http_with_client(config, client)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::ConfigError(_)));
+        assert!(!manager.is_connected("stdio-only"));
     }
 }

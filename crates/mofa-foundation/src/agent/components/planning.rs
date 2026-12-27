@@ -222,7 +222,10 @@ impl PlanningExecutor {
 
     /// Register tools available to steps.
     pub fn with_tools(mut self, tools: Vec<Arc<dyn DynTool>>) -> Self {
-        let map = tools.into_iter().map(|t| (t.name().to_string(), t)).collect();
+        let map = tools
+            .into_iter()
+            .map(|t| (t.name().to_string(), t))
+            .collect();
         self.tools = Arc::new(map);
         self
     }
@@ -355,9 +358,7 @@ impl PlanningExecutor {
                     let prior = outputs.clone();
                     let tools = self.tools.clone();
                     let provider = self.provider.clone();
-                    async move {
-                        run_step(tools, provider, step, prior, child_ctx).await
-                    }
+                    async move { run_step(tools, provider, step, prior, child_ctx).await }
                 })
                 .collect();
 
@@ -374,11 +375,7 @@ impl PlanningExecutor {
         Ok(all_records)
     }
 
-    async fn synthesize(
-        &self,
-        goal: &str,
-        records: &[PlanningStepRecord],
-    ) -> AgentResult<String> {
+    async fn synthesize(&self, goal: &str, records: &[PlanningStepRecord]) -> AgentResult<String> {
         let step_outputs: Vec<_> = records
             .iter()
             .map(|r| {
@@ -392,8 +389,7 @@ impl PlanningExecutor {
 
         let prompt = format!(
             "Goal: {goal}\nStep outputs: {}\n\nSynthesize a final answer from the step outputs.",
-            serde_json::to_string_pretty(&step_outputs)
-                .unwrap_or_else(|_| "[]".to_string())
+            serde_json::to_string_pretty(&step_outputs).unwrap_or_else(|_| "[]".to_string())
         );
 
         LLMClient::new(self.provider.clone())
@@ -504,9 +500,8 @@ async fn reflect_on_step(
         .await
         .map_err(llm_to_agent)?;
 
-    serde_json::from_str(&content).map_err(|e| {
-        AgentError::ReasoningError(format!("reflection returned invalid JSON: {e}"))
-    })
+    serde_json::from_str(&content)
+        .map_err(|e| AgentError::ReasoningError(format!("reflection returned invalid JSON: {e}")))
 }
 
 // ============================================================================
@@ -523,7 +518,10 @@ fn fallback_output(step: &PlannedStep, prior: &BTreeMap<String, String>) -> Stri
             .filter_map(|d| prior.get(d).map(|o| format!("{d} => {o}")))
             .collect::<Vec<_>>()
             .join("; ");
-        format!("Completed '{}': {} | Inputs: {inputs}", step.id, step.description)
+        format!(
+            "Completed '{}': {} | Inputs: {inputs}",
+            step.id, step.description
+        )
     }
 }
 
@@ -569,7 +567,9 @@ mod tests {
         ChatCompletionRequest, ChatCompletionResponse, ChatMessage, Choice, EmbeddingRequest,
         EmbeddingResponse, FinishReason, LLMResult, ModelInfo, Usage,
     };
-    use mofa_kernel::agent::components::tool::{Tool, ToolExt, ToolInput, ToolMetadata, ToolResult};
+    use mofa_kernel::agent::components::tool::{
+        Tool, ToolExt, ToolInput, ToolMetadata, ToolResult,
+    };
     use serde_json::Value;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -599,8 +599,12 @@ mod tests {
 
     #[async_trait]
     impl LLMProvider for ScriptedProvider {
-        fn name(&self) -> &str { "scripted" }
-        fn default_model(&self) -> &str { "scripted-model" }
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        fn default_model(&self) -> &str {
+            "scripted-model"
+        }
 
         async fn chat(&self, req: ChatCompletionRequest) -> LLMResult<ChatCompletionResponse> {
             self.captured.lock().await.push(req);
@@ -616,17 +620,25 @@ mod tests {
                     finish_reason: Some(FinishReason::Stop),
                     logprobs: None,
                 }],
-                usage: Some(Usage { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }),
+                usage: Some(Usage {
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                }),
                 system_fingerprint: None,
             })
         }
 
         async fn embedding(&self, _: EmbeddingRequest) -> LLMResult<EmbeddingResponse> {
-            Err(crate::llm::LLMError::ProviderNotSupported("no embeddings".into()))
+            Err(crate::llm::LLMError::ProviderNotSupported(
+                "no embeddings".into(),
+            ))
         }
 
         async fn get_model_info(&self, _: &str) -> LLMResult<ModelInfo> {
-            Err(crate::llm::LLMError::ProviderNotSupported("no model info".into()))
+            Err(crate::llm::LLMError::ProviderNotSupported(
+                "no model info".into(),
+            ))
         }
     }
 
@@ -642,8 +654,12 @@ mod tests {
 
     #[async_trait]
     impl Tool for DelayTool {
-        fn name(&self) -> &str { self.tool_name }
-        fn description(&self) -> &str { "Delayed stub tool" }
+        fn name(&self) -> &str {
+            self.tool_name
+        }
+        fn description(&self) -> &str {
+            "Delayed stub tool"
+        }
         fn parameters_schema(&self) -> Value {
             json!({"type": "object", "properties": {"step_id": {"type": "string"}}})
         }
@@ -654,7 +670,9 @@ mod tests {
             ToolResult::success(json!({"done": self.tool_name}))
         }
 
-        fn metadata(&self) -> ToolMetadata { ToolMetadata::default() }
+        fn metadata(&self) -> ToolMetadata {
+            ToolMetadata::default()
+        }
     }
 
     // -------------------------------------------------------------------
@@ -693,7 +711,8 @@ mod tests {
                         "completion_criterion": "combines both"
                     }
                 ]
-            }).to_string(),
+            })
+            .to_string(),
             // reflect search-a
             json!({"satisfied": true, "rationale": "ok"}).to_string(),
             // reflect search-b
@@ -724,7 +743,11 @@ mod tests {
             .expect("executor should succeed");
         let elapsed = start.elapsed();
 
-        assert_eq!(counter.load(Ordering::SeqCst), 2, "both tools must have been called");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            2,
+            "both tools must have been called"
+        );
         assert_eq!(result.final_response, "Final Rust report");
         // Sequential would take ≥ 400ms; parallel should finish in < 500ms.
         assert!(
@@ -750,7 +773,8 @@ mod tests {
                     "expected_inputs": ["goal"],
                     "completion_criterion": "is a summary"
                 }]
-            }).to_string(),
+            })
+            .to_string(),
             json!({"satisfied": true, "rationale": "ok"}).to_string(),
             "Done".to_string(),
         ]));
@@ -813,7 +837,8 @@ mod tests {
                     "expected_inputs": ["goal"],
                     "completion_criterion": "draft is thorough"
                 }]
-            }).to_string(),
+            })
+            .to_string(),
             // Reflection: not satisfied → triggers re-plan
             json!({"satisfied": false, "rationale": "too shallow"}).to_string(),
             // Second plan (re-plan)
@@ -827,7 +852,8 @@ mod tests {
                     "expected_inputs": ["goal"],
                     "completion_criterion": "draft is thorough"
                 }]
-            }).to_string(),
+            })
+            .to_string(),
             // Reflection: satisfied
             json!({"satisfied": true, "rationale": "thorough enough"}).to_string(),
             // Synthesis
@@ -835,15 +861,17 @@ mod tests {
         ]));
 
         let planner = Arc::new(PromptPlanner::new(provider.clone()));
-        let executor = PlanningExecutor::new(planner, provider)
-            .with_max_replans(1);
+        let executor = PlanningExecutor::new(planner, provider).with_max_replans(1);
 
         let result = executor
             .execute("Write report", &AgentContext::new("replan-test"))
             .await
             .expect("executor should succeed after re-planning");
 
-        assert_eq!(result.replans, 1, "exactly one re-plan should have occurred");
+        assert_eq!(
+            result.replans, 1,
+            "exactly one re-plan should have occurred"
+        );
         assert_eq!(result.final_response, "Final report");
         assert_eq!(result.steps.len(), 1);
         assert_eq!(result.steps[0].step.id, "rewrite");

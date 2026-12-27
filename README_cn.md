@@ -93,7 +93,23 @@ Credits 折算（折算规则可配置，余额实时扣减）
 - 会话 / 每日预算控制，每次 LLM 调用实时校验额度
 - Prometheus Token 指标与 OpenAI 兼容网关 API
 
-**路线图规划中（见[企业级能力](#企业级能力)）**：持久化租户账本、Credits 余额、套餐计费与账单、充值通道。
+**企业级计费闭环（开启 `enterprise` feature）：**
+
+- 多租户身份体系、按用户/租户 API Key、scope 鉴权与审计日志
+- PostgreSQL 持久化定价规则与 Credits 折算比例，用量记录保存价格快照
+- 租户及终端用户 Credits 子账户（预付费 / 用户优先扣租户 / 租户池），冻结→结算→释放全链路幂等
+- 持久化预算、套餐、订阅、账单/对账与用量报表
+- 充值套餐与订单、支付宝 / 微信支付渠道、验签回调、退款与对账
+- 网关 HTTP API：`/api/v1/admin/*`、`/api/v1/credits/*`、`/api/v1/recharge/*`、`/api/v1/subscriptions*`、`/api/v1/payments/webhooks/{channel}`
+
+**业务系统嵌入能力（智能体编排）：**
+
+- 租户数据源连接器（PostgreSQL 事务、只读模式、行数限制、语句超时、schema 自省、幂等写入）
+- 可执行工作流 DSL（YAML / TOML / JSON）：JSON Schema 校验、模板、循环、并行/汇聚/子流程节点、LLM / SQL / HTTP / 工具执行器、失败与补偿路由
+- 持久化 PostgreSQL 工作流运行时：版本管理与激活、幂等运行键、Wait/HITL 暂停恢复、取消、节点检查点与事件、运行重放
+- 工具调用治理：`ToolContext` 上下文透传、权限/HITL 审批、幂等/outbox/补偿、Postgres 与 MCP HTTP 工具适配、OpenAI JSON Schema 结构化输出
+- 稳定 OpenAPI 3.1 契约 `GET /api/v1/openapi.json`，无第三方依赖的 [Python](sdk/python/README.md) 与 [Java](sdk/java/README.md) 网关 SDK，以及 UniFFI `WorkflowRuntimeService` 绑定
+- 配额检查、审计日志过滤（action/resource/actor/time）与监控面板企业成本视图
 
 ### MoFA 与 Token 中转站的区别
 
@@ -309,12 +325,12 @@ MoFA 集成了 [Rhai](https://github.com/rhaiscript/rhai) 嵌入式脚本语言�
 - [ ] 向智能体操作系统演进
 
 ### 企业级能力
-- [ ] 多租户用户体系与认证（用户/租户实体、按用户 API Key、网关鉴权）
-- [ ] 持久化用量→成本账本（预算/配额状态落库、按租户归集）
-- [ ] Token 审计与报表（按租户/用户审计查询、管理 API、看板视图）
-- [ ] Credits 体系（数据库配置 Token 原价→Credits 折算规则、余额账户、调用实时扣减）
-- [ ] 套餐计费与账单（Credits 套餐、账单/对账、租户成本分摊）
-- [ ] 充值与支付通道（充值流程、余额流水）
+- [x] 多租户用户体系与认证（用户/租户实体、按用户 API Key、网关鉴权）
+- [x] 持久化用量→成本账本（预算/配额状态落库、按租户归集）
+- [x] Token 审计与报表（按租户/用户审计查询、管理 API、看板视图）
+- [x] Credits 体系（数据库配置 Token 原价→Credits 折算规则、余额账户、调用实时扣减）
+- [x] 套餐计费与账单（Credits 套餐、账单/对账、租户成本分摊）
+- [x] 充值与支付通道（充值流程、余额流水）
 
 ## 快速开始
 
@@ -326,6 +342,102 @@ MoFA 集成了 [Rhai](https://github.com/rhaiscript/rhai) 嵌入式脚本语言�
 [dependencies]
 mofa-sdk = "0.1.0"
 ```
+
+### 业务系统嵌入 SDK（闭环）
+
+开启 `enterprise` feature 后，仅通过 `mofa-sdk` 即可打通计量 → Credits → 计费 → 智能体的完整链路：
+
+```toml
+[dependencies]
+mofa-sdk = { version = "0.1", features = ["enterprise"] }
+```
+
+```rust
+use std::sync::Arc;
+use chrono::{Duration, Utc};
+use mofa_sdk::enterprise::{
+    CreditOwnerType, Currency, EnterpriseServices, PostgresEnterpriseStore, PriceRule, UserRole,
+};
+use mofa_sdk::llm::LLMClient;
+use mofa_sdk::workflow::{
+    PostgresWorkflowRuntimeStore, StartRunOptions, WorkflowRuntime, WorkflowRuntimeStore,
+};
+
+let store = PostgresEnterpriseStore::connect(&database_url).await?;
+store.run_migrations().await?;
+let services = Arc::new(EnterpriseServices::new(Arc::new(store.clone())));
+
+let tenant = services.identity.create_tenant("Acme", "acme", Currency::Cny).await?;
+let user = services.identity
+    .create_user(tenant.id, "alice@acme.test", "Alice", UserRole::TenantAdmin)
+    .await?;
+let issued = services.identity
+    .create_api_key(tenant.id, Some(user.id), "laptop", vec!["chat:write".into()], None)
+    .await?;
+let auth_ctx = services.identity.authenticate(&issued.plaintext_key).await?;
+
+services.pricing.create_credit_rate(Currency::Cny, 1_000_000).await?;
+let mut rule = PriceRule::new(None, "openai", "gpt-4o", Currency::Cny, 3_000_000, 4_000_000, 0)?;
+rule.effective_from = Utc::now() - Duration::hours(1);
+services.pricing.create_price_rule(rule).await?;
+services.credits.grant(tenant.id, CreditOwnerType::Tenant, tenant.id, 10_000_000, "welcome", None, None).await?;
+
+let llm = LLMClient::new(provider).with_billing_services(services.clone(), tenant.id, Some(user.id));
+let reply = llm.chat().user("hello").max_tokens(256).send().await?;
+
+let workflow_store = Arc::new(PostgresWorkflowRuntimeStore::connect(&database_url).await?);
+workflow_store.run_migrations().await?;
+let runtime = WorkflowRuntime::new(workflow_store as Arc<dyn WorkflowRuntimeStore>);
+let engine = runtime.engine();
+engine.set_enterprise_services(services.clone()).await;
+engine.set_sql_executor(Arc::new(data_source_service)).await;
+engine.set_tool_plugin(tool_plugin).await;
+engine.set_governor(governor).await;
+engine.register_llm_agent("metered-agent", Arc::new(metered_agent)).await;
+
+let saved = runtime.save_definition(tenant.id, &definition).await?;
+let run = runtime.start_run(StartRunOptions {
+    tenant_id: tenant.id,
+    workflow_id: "order-flow".into(),
+    version: None,
+    input: serde_json::json!({ "order_id": "A-1", "amount": 42 }),
+    idempotency_key: Some("order-A-1".into()),
+    created_by: Some(user.id),
+    wait: true,
+}).await?;
+```
+
+`WorkflowRuntime` 支持版本化定义、幂等运行键、Wait/HITL `resume_run`、`replay_run`、`cancel_run`、`recover_runs`、节点检查点与有序事件。`ToolPlugin` + `ToolGovernor` 基于 `ToolContext` 透传租户/用户/运行/节点信息，并执行权限、审批、超时、幂等重放、outbox 与补偿。完整可运行示例见 [`examples/enterprise_closed_loop`](examples/enterprise_closed_loop)。
+
+#### DSL 任务执行器字段（Tool / SQL）
+
+工作流定义支持 YAML、TOML 或 JSON；Tool / SQL 任务字段如下：
+
+```yaml
+nodes:
+  - type: task
+    id: charge
+    executor_type: tool
+    tool_name: billing.charge         # 别名: tool
+    arguments: { amount: "{{ input.amount }}" }
+    permissions: ["billing:write"]    # 传入 ToolContext；支持 "*" 与 "prefix:*"
+    approval: approved                # 别名: approval_status (approved|rejected|pending|not_required)
+    timeout_ms: 5000                  # 必须 > 0
+    outbox_topic: billing.events      # 成功后写入 outbox
+
+  - type: task
+    id: load
+    executor_type: sql
+    data_source_id: "<data-source-uuid>"
+    query: "SELECT label, amount FROM orders WHERE label = $1"
+    params: ["{{ run.input.label }}"] # 模板渲染后的位置参数（$1, $2, ...）
+    mode: read                        # read（默认）| write
+    max_rows: 50
+    timeout_ms: 5000
+```
+
+任务节点还支持 `executor_type: function | http | script`，节点 `config.on_error` 失败补偿路由与 `retry_policy`；工作流支持 `task`、`llm_agent`、`wait`（HITL 暂停/恢复）、`loop`、`parallel`/`join`、`sub_workflow` 与 `transform` 节点。
+
 运行时模式最适合需要构建完整智能体工作流的场景，具体包括：
 
   ---

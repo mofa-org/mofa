@@ -116,6 +116,12 @@ pub mod kernel {
     pub mod error {
         pub use mofa_kernel::error::*;
     }
+    pub mod data {
+        pub use mofa_kernel::data::*;
+    }
+    pub mod workflow {
+        pub use mofa_kernel::workflow::*;
+    }
 
     // ---------------------------------------------------------------------
     // Curated, commonly-used exports
@@ -161,6 +167,27 @@ pub mod kernel {
 
     // Storage trait
     pub use mofa_kernel::Storage;
+
+    // Tenant-scoped data source and SQL execution contracts
+    pub use mofa_kernel::data::{
+        ColumnInfo, DataError, DataResult, DataSourceKind, DataSourceRecord, DataSourceStore,
+        SecretResolver, SqlBatchRequest, SqlExecutor, SqlMode, SqlRequest, SqlResult, SqlStatement,
+        TableInfo,
+    };
+
+    // Tool governance context and contracts
+    pub use mofa_kernel::agent::components::governance::{
+        CompensationHandler, IdempotencyAcquire, IdempotencyRecord, IdempotencyStatus, OutboxEntry,
+        OutboxStatus, OutboxStore, ToolApprovalDecision, ToolApprovalProvider, ToolApprovalRequest,
+        ToolApprovalStatus, ToolContext, ToolIdempotencyStore,
+    };
+
+    // Workflow runtime contracts (durable runs, checkpoints, events)
+    pub use mofa_kernel::workflow::{
+        NodeRunStatus, WorkflowCheckpoint, WorkflowDefinitionRecord, WorkflowEvent,
+        WorkflowNodeRun, WorkflowRun, WorkflowRunStatus, WorkflowRuntimeError,
+        WorkflowRuntimeResult, WorkflowRuntimeStore, WorkflowVersionInfo,
+    };
 
     // HITL (Human-in-the-Loop) types - see also crate::hitl module
     pub use mofa_kernel::hitl::{
@@ -357,10 +384,23 @@ pub mod plugins {
 
     pub use mofa_kernel::PluginPriority;
 
+    // Tool execution governance (permissions, approval, idempotency, outbox)
+    pub use mofa_plugins::governance::*;
+
     // Hot reload utilities
     pub mod hot_reload {
         pub use mofa_plugins::hot_reload::*;
     }
+}
+
+// =============================================================================
+// Tenancy-scoped data sources and SQL execution
+// =============================================================================
+
+/// Tenant-scoped data sources, credential resolvers and SQL execution.
+pub mod data {
+    pub use mofa_foundation::data::*;
+    pub use mofa_kernel::data::*;
 }
 
 // =============================================================================
@@ -430,6 +470,27 @@ pub mod workflow {
         NodeConfigDef, NodeDefinition, RetryPolicy, TaskExecutorDef, TimeoutConfig, TransformDef,
         WorkflowConfig, WorkflowDefinition, WorkflowDslParser, WorkflowMetadata,
     };
+
+    // Durable workflow runtime contracts (kernel layer)
+    pub use mofa_kernel::workflow::{
+        NodeRunStatus, WorkflowCheckpoint, WorkflowDefinitionRecord, WorkflowEvent,
+        WorkflowNodeRun, WorkflowRun, WorkflowRunStatus, WorkflowRuntimeError,
+        WorkflowRuntimeResult, WorkflowRuntimeStore, WorkflowVersionInfo,
+    };
+
+    // Durable workflow runtime (foundation / PostgreSQL)
+    #[cfg(any(
+        feature = "workflow-runtime",
+        feature = "persistence-postgres",
+        feature = "enterprise"
+    ))]
+    pub use mofa_foundation::workflow::{
+        LlmAgentWorkflowAgent, PostgresWorkflowRuntimeStore, ReplayRunOptions, ReplayRunResult,
+        ResumeRunOptions, RuntimeResult, StartRunOptions, StartRunResult, TaskCallContext,
+        TaskHandler, TaskHandlerFuture, WorkflowAgent, WorkflowAgentContext,
+        WorkflowExecutionEngine, WorkflowRuntime, parse_definition_document,
+        validate_workflow_definition,
+    };
 }
 
 // =============================================================================
@@ -442,7 +503,7 @@ pub mod prelude {
         AgentCapabilities, AgentCapabilitiesBuilder, AgentContext, AgentError, AgentInput,
         AgentMetadata, AgentOutput, AgentResult, AgentState, MoFAAgent,
     };
-    pub use crate::runtime::{AgentBuilder, AgentRunner, run_agents, SimpleRuntime};
+    pub use crate::runtime::{AgentBuilder, AgentRunner, SimpleRuntime, run_agents};
     pub use async_trait::async_trait;
 }
 
@@ -450,6 +511,14 @@ pub mod prelude {
 #[cfg(feature = "monitoring")]
 pub mod dashboard {
     pub use mofa_monitoring::*;
+}
+
+/// Enterprise billing facade: identity/API keys, pricing, credits, budgets,
+/// plans, statements, recharge packages and payment channels.
+#[cfg(feature = "enterprise")]
+pub mod enterprise {
+    pub use mofa_foundation::enterprise::*;
+    pub use mofa_kernel::enterprise::*;
 }
 
 // Rhai scripting helpers (explicit module)

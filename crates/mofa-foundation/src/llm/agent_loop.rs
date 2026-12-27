@@ -15,6 +15,7 @@ use crate::llm::types::{
     ChatCompletionRequest, ChatMessage, ContentPart, ImageUrl, LLMResult, MessageContent, Role,
     Tool,
 };
+use mofa_kernel::agent::components::governance::ToolContext;
 use mofa_kernel::agent::types::error::{GlobalError, GlobalResult};
 use std::collections::HashMap;
 use std::path::Path;
@@ -59,6 +60,8 @@ pub struct AgentLoop {
     provider: Arc<dyn LLMProvider>,
     /// Tool executor
     tools: Arc<dyn ToolExecutor>,
+    /// Governance context propagated to tool calls
+    tool_context: Option<ToolContext>,
     /// Configuration
     config: AgentLoopConfig,
 }
@@ -84,8 +87,20 @@ impl AgentLoop {
         Self {
             provider,
             tools,
+            tool_context: None,
             config,
         }
+    }
+
+    /// Attach a governance context propagated to every tool call.
+    pub fn with_tool_context(mut self, ctx: ToolContext) -> Self {
+        self.tool_context = Some(ctx);
+        self
+    }
+
+    /// Replace the governance context used for tool calls.
+    pub fn set_tool_context(&mut self, ctx: Option<ToolContext>) {
+        self.tool_context = ctx;
     }
 
     /// Create with default configuration
@@ -305,9 +320,23 @@ impl AgentLoop {
         let span = tracing::info_span!("agent_loop.tool_call", tool = %name);
         let timeout_dur = self.config.tool_timeout;
 
+        let mut tool_ctx = self.tool_context.clone().unwrap_or_default();
+        let now = chrono::Utc::now();
+        let timeout_deadline = now
+            + chrono::Duration::from_std(timeout_dur)
+                .unwrap_or_else(|_| chrono::Duration::seconds(30));
+        tool_ctx.deadline = Some(
+            tool_ctx
+                .deadline
+                .map(|deadline| deadline.min(timeout_deadline))
+                .unwrap_or(timeout_deadline),
+        );
+
         match tokio::time::timeout(
             timeout_dur,
-            self.tools.execute(name, arguments).instrument(span),
+            self.tools
+                .execute_with_context(name, arguments, &tool_ctx)
+                .instrument(span),
         )
         .await
         {

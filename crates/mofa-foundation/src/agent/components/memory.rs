@@ -86,12 +86,8 @@ impl Memory for InMemoryStorage {
                 .any(|kw| key_lc.contains(kw.as_str()) || value_lc.contains(kw.as_str()))
         };
 
-        let mut results: Vec<MemoryItem> = self
-            .data
-            .values()
-            .filter(matches_query)
-            .cloned()
-            .collect();
+        let mut results: Vec<MemoryItem> =
+            self.data.values().filter(matches_query).cloned().collect();
 
         results.sort_by(|a, b| {
             b.score

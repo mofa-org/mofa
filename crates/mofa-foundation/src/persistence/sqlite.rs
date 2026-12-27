@@ -670,6 +670,10 @@ impl ApiCallStore for SqliteStore {
         let mut sql = String::from("SELECT * FROM entity_llm_api_call WHERE 1=1");
         let mut binds: Vec<String> = Vec::new();
 
+        if let Some(tenant_id) = filter.tenant_id {
+            sql.push_str(" AND tenant_id = ?");
+            binds.push(tenant_id.to_string());
+        }
         if let Some(user_id) = filter.user_id {
             sql.push_str(" AND user_id = ?");
             binds.push(user_id.to_string());
@@ -737,6 +741,10 @@ impl ApiCallStore for SqliteStore {
 
         let mut binds: Vec<String> = Vec::new();
 
+        if let Some(tenant_id) = filter.tenant_id {
+            sql.push_str(" AND tenant_id = ?");
+            binds.push(tenant_id.to_string());
+        }
         if let Some(user_id) = filter.user_id {
             sql.push_str(" AND user_id = ?");
             binds.push(user_id.to_string());

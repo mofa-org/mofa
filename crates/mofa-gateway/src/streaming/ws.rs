@@ -34,7 +34,8 @@
 //! ```
 
 use axum::extract::{State, WebSocketUpgrade, ws::Message};
-use axum::response::Response;
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use mofa_kernel::llm::streaming::{StreamChunk, StreamError};
 use mofa_kernel::llm::types::FinishReason;
@@ -80,16 +81,60 @@ fn finish_reason_str(fr: &FinishReason) -> &'static str {
 ///
 /// Upgrades the connection to WebSocket and streams chat completion chunks
 /// as JSON text messages.
-pub async fn ws_chat_completions(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(|socket| handle_ws_session(socket, state))
+pub async fn ws_chat_completions(
+    State(state): State<AppState>,
+    headers_map: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    #[cfg(feature = "enterprise")]
+    let enterprise = if let Some(services) = &state.enterprise {
+        use crate::openai_compat::handler::billing;
+        let Some(raw_key) = billing::extract_api_key(&headers_map) else {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": {
+                        "message": "Missing API key (Authorization: Bearer or X-API-Key)",
+                        "type": "authentication_error"
+                    }
+                })),
+            )
+                .into_response();
+        };
+        match services.identity.authenticate(&raw_key).await {
+            Ok(ctx) => Some((services.clone(), ctx)),
+            Err(err) => return billing::error_response(err),
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "enterprise"))]
+    let enterprise = ();
+    ws.on_upgrade(move |socket| handle_ws_session(socket, state, enterprise))
 }
+
+#[cfg(feature = "enterprise")]
+type WsEnterprise = Option<(
+    std::sync::Arc<mofa_foundation::enterprise::EnterpriseServices>,
+    mofa_kernel::enterprise::TenantContext,
+)>;
+#[cfg(not(feature = "enterprise"))]
+type WsEnterprise = ();
+#[cfg(feature = "enterprise")]
+type WsMeter = Option<crate::openai_compat::handler::billing::CallMeter>;
+#[cfg(not(feature = "enterprise"))]
+type WsMeter = ();
 
 /// Main WebSocket session handler.
 ///
 /// Waits for the client's initial JSON request message, then drives the
 /// inference stream, forwarding chunks until the stream ends or the client
 /// disconnects.
-async fn handle_ws_session(mut socket: axum::extract::ws::WebSocket, state: AppState) {
+async fn handle_ws_session(
+    mut socket: axum::extract::ws::WebSocket,
+    state: AppState,
+    enterprise: WsEnterprise,
+) {
     // ── 1. Receive the chat completion request ────────────────────────────
     let req: ChatCompletionRequest = match socket.recv().await {
         Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
@@ -138,6 +183,44 @@ async fn handle_ws_session(mut socket: axum::extract::ws::WebSocket, state: AppS
     let inference_req =
         InferenceRequest::new(&req.model, &prompt, 7168).with_priority(req.priority());
 
+    #[cfg(feature = "enterprise")]
+    let meter = match enterprise {
+        Some((services, tenant)) => {
+            use crate::openai_compat::handler::billing;
+            let prompt_tokens = crate::openai_compat::handler::estimate_tokens(&prompt);
+            let max_completion_tokens = req.max_tokens.unwrap_or(4096);
+            match billing::CallMeter::start(
+                services,
+                tenant.tenant_id,
+                tenant.user_id,
+                &req.model,
+                prompt_tokens,
+                max_completion_tokens,
+            )
+            .await
+            {
+                Ok(meter) => Some(meter),
+                Err(err) => {
+                    let response = billing::error_response(err);
+                    let text = axum::body::to_bytes(response.into_body(), 16 * 1024)
+                        .await
+                        .ok()
+                        .and_then(|b| String::from_utf8(b.to_vec()).ok())
+                        .unwrap_or_else(|| {
+                            "{\"error\":{\"message\":\"billing error\"}}".to_string()
+                        });
+                    let _ = socket.send(Message::Text(text)).await;
+                    return;
+                }
+            }
+        }
+        None => None,
+    };
+    #[cfg(not(feature = "enterprise"))]
+    let meter: WsMeter = ();
+    #[cfg(not(feature = "enterprise"))]
+    let _ = enterprise;
+
     let (_result, token_stream) = {
         let mut orch = state.orchestrator.write().await;
         orch.infer_stream(&inference_req)
@@ -151,7 +234,7 @@ async fn handle_ws_session(mut socket: axum::extract::ws::WebSocket, state: AppS
     // Cancellation is handled implicitly: stream_chunks_to_ws returns early
     // whenever socket.send() fails (i.e. the client closed the connection).
     // The BoxTokenStream is dropped at that point, stopping the producer.
-    stream_chunks_to_ws(&mut socket, token_stream, &id, &model, created).await;
+    stream_chunks_to_ws(&mut socket, token_stream, &id, &model, created, meter).await;
 
     let _ = socket.close().await;
 }
@@ -166,7 +249,10 @@ async fn stream_chunks_to_ws(
     id: &str,
     model: &str,
     created: u64,
+    mut meter: WsMeter,
 ) {
+    #[cfg(feature = "enterprise")]
+    let mut completion_bytes: usize = 0;
     // Role chunk
     let role_chunk = ChatCompletionChunk {
         id: id.to_string(),
@@ -186,6 +272,15 @@ async fn stream_chunks_to_ws(
     if let Ok(json) = serde_json::to_string(&role_chunk)
         && socket.send(Message::Text(json)).await.is_err()
     {
+        #[cfg(feature = "enterprise")]
+        if let Some(meter) = meter.take() {
+            let _ = meter
+                .fail(
+                    mofa_kernel::enterprise::UsageStatus::Cancelled,
+                    "client disconnected",
+                )
+                .await;
+        }
         return; // client disconnected
     }
 
@@ -194,6 +289,15 @@ async fn stream_chunks_to_ws(
         match item {
             Err(StreamError::Provider { message, .. }) => {
                 error!(error = %message, "WebSocket: upstream stream error");
+                #[cfg(feature = "enterprise")]
+                if let Some(meter) = meter.take() {
+                    let _ = meter
+                        .fail(
+                            mofa_kernel::enterprise::UsageStatus::Failed,
+                            format!("upstream stream error: {message}"),
+                        )
+                        .await;
+                }
                 let err = serde_json::json!({
                     "error": {"message": message, "type": "stream_error"}
                 });
@@ -202,9 +306,27 @@ async fn stream_chunks_to_ws(
             }
             Err(e) => {
                 error!(error = %e, "WebSocket: stream error");
+                #[cfg(feature = "enterprise")]
+                if let Some(meter) = meter.take() {
+                    let _ = meter
+                        .fail(
+                            mofa_kernel::enterprise::UsageStatus::Failed,
+                            format!("stream error: {e}"),
+                        )
+                        .await;
+                }
                 break;
             }
             Ok(sc) if sc.is_done() => {
+                #[cfg(feature = "enterprise")]
+                if let Some(meter) = meter.take() {
+                    let tokens = crate::openai_compat::handler::billing::estimate_completion_tokens(
+                        completion_bytes,
+                    );
+                    if let Err(err) = meter.settle(tokens).await {
+                        error!(error = %err, "WebSocket: enterprise settlement failed");
+                    }
+                }
                 // Emit the stop chunk with finish_reason then break
                 let finish = sc
                     .finish_reason
@@ -230,6 +352,10 @@ async fn stream_chunks_to_ws(
                 break;
             }
             Ok(sc) => {
+                #[cfg(feature = "enterprise")]
+                {
+                    completion_bytes = completion_bytes.saturating_add(sc.delta.len());
+                }
                 // Regular content chunk
                 let chunk = ChatCompletionChunk {
                     id: id.to_string(),
@@ -250,6 +376,15 @@ async fn stream_chunks_to_ws(
                     Ok(json) => {
                         if socket.send(Message::Text(json)).await.is_err() {
                             debug!("WebSocket: client disconnected during stream");
+                            #[cfg(feature = "enterprise")]
+                            if let Some(meter) = meter.take() {
+                                let _ = meter
+                                    .fail(
+                                        mofa_kernel::enterprise::UsageStatus::Cancelled,
+                                        "client disconnected",
+                                    )
+                                    .await;
+                            }
                             return;
                         }
                     }
@@ -260,6 +395,17 @@ async fn stream_chunks_to_ws(
             }
         }
     }
+
+    #[cfg(feature = "enterprise")]
+    if let Some(meter) = meter.take() {
+        let tokens =
+            crate::openai_compat::handler::billing::estimate_completion_tokens(completion_bytes);
+        if let Err(err) = meter.settle(tokens).await {
+            error!(error = %err, "WebSocket: enterprise settlement failed");
+        }
+    }
+    #[cfg(not(feature = "enterprise"))]
+    let _ = &mut meter;
 
     // [DONE] terminator
     let _ = socket.send(Message::Text("[DONE]".to_string())).await;

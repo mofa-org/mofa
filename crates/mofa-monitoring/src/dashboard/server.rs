@@ -155,6 +155,8 @@ pub struct DashboardServer {
     otlp_metrics_handles: Option<OtlpExporterHandles>,
     session_recorder: Option<Arc<dyn SessionRecorder>>,
     debug_event_rx: Option<mpsc::Receiver<DebugEvent>>,
+    #[cfg(feature = "enterprise")]
+    enterprise: Option<Arc<mofa_foundation::enterprise::EnterpriseServices>>,
 }
 
 impl DashboardServer {
@@ -176,6 +178,8 @@ impl DashboardServer {
             otlp_metrics_handles: None,
             session_recorder: None,
             debug_event_rx: None,
+            #[cfg(feature = "enterprise")]
+            enterprise: None,
         }
     }
 
@@ -216,6 +220,17 @@ impl DashboardServer {
         self
     }
 
+    /// Attach enterprise services so the dashboard exposes ledger-backed
+    /// usage, quota and billing views under `/api/costs/enterprise/*`.
+    #[cfg(feature = "enterprise")]
+    pub fn with_enterprise(
+        mut self,
+        enterprise: Arc<mofa_foundation::enterprise::EnterpriseServices>,
+    ) -> Self {
+        self.enterprise = Some(enterprise);
+        self
+    }
+
     /// Attach a channel receiver for debug events to stream to WebSocket clients.
     ///
     /// This enables real-time debugging by forwarding `DebugEvent`s from the
@@ -239,6 +254,16 @@ impl DashboardServer {
         self.ws_handler = Some(ws_handler.clone());
 
         // API routes
+        #[cfg(feature = "enterprise")]
+        let api_router = match &self.enterprise {
+            Some(enterprise) => super::api::create_api_router_with_enterprise(
+                self.collector.clone(),
+                self.session_recorder.clone(),
+                enterprise.clone(),
+            ),
+            None => create_api_router(self.collector.clone(), self.session_recorder.clone()),
+        };
+        #[cfg(not(feature = "enterprise"))]
         let api_router = create_api_router(self.collector.clone(), self.session_recorder.clone());
         let prometheus_exporter = if let Some(exporter) = &self.prometheus_exporter {
             exporter.clone()

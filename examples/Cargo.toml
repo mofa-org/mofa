@@ -67,6 +67,7 @@ members = [
     "swarm_orchestrator",
     "swarm_hitl_gate",
     "planning_agent",
+    "enterprise_closed_loop",
 ]
 
 [workspace.package]

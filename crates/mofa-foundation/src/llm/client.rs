@@ -33,6 +33,15 @@ use super::provider::{LLMConfig, LLMProvider};
 use super::token_budget::ContextWindowManager;
 use super::tool_executor::ToolExecutor;
 use super::types::*;
+#[cfg(feature = "enterprise")]
+use crate::enterprise::metering::{
+    CallMeter, DEFAULT_MAX_COMPLETION_TOKENS, EnterpriseBillingConfig,
+    enterprise_error_to_llm_error, estimate_chat_request_prompt_tokens,
+    estimate_chat_response_completion_tokens, wrap_chat_stream,
+};
+use mofa_kernel::agent::components::governance::ToolContext;
+#[cfg(feature = "enterprise")]
+use mofa_kernel::enterprise::UsageStatus;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,9 +72,12 @@ use std::time::Duration;
 ///
 /// info!("{}", response.content().unwrap_or_default());
 /// ```
+#[derive(Clone)]
 pub struct LLMClient {
     provider: Arc<dyn LLMProvider>,
     config: LLMConfig,
+    #[cfg(feature = "enterprise")]
+    enterprise_billing: Option<EnterpriseBillingConfig>,
 }
 
 impl LLMClient {
@@ -75,13 +87,54 @@ impl LLMClient {
         Self {
             provider,
             config: LLMConfig::default(),
+            #[cfg(feature = "enterprise")]
+            enterprise_billing: None,
         }
     }
 
     /// 使用配置创建客户端
     /// Create client with configuration
     pub fn with_config(provider: Arc<dyn LLMProvider>, config: LLMConfig) -> Self {
-        Self { provider, config }
+        Self {
+            provider,
+            config,
+            #[cfg(feature = "enterprise")]
+            enterprise_billing: None,
+        }
+    }
+
+    /// Attach enterprise billing services to every LLM call made through this
+    /// client.
+    ///
+    /// Calls are priced, budget-checked, held, settled and released through
+    /// the configured [`EnterpriseBillingConfig`].
+    #[cfg(feature = "enterprise")]
+    pub fn with_enterprise_billing(mut self, billing: EnterpriseBillingConfig) -> Self {
+        self.enterprise_billing = Some(billing);
+        self
+    }
+
+    /// Convenience constructor attaching enterprise billing for a tenant/user.
+    #[cfg(feature = "enterprise")]
+    pub fn with_billing_services(
+        self,
+        services: Arc<crate::enterprise::EnterpriseServices>,
+        tenant_id: uuid::Uuid,
+        user_id: Option<uuid::Uuid>,
+    ) -> Self {
+        self.with_enterprise_billing(EnterpriseBillingConfig::new(services, tenant_id, user_id))
+    }
+
+    /// Replace or clear the enterprise billing configuration.
+    #[cfg(feature = "enterprise")]
+    pub fn set_enterprise_billing(&mut self, billing: Option<EnterpriseBillingConfig>) {
+        self.enterprise_billing = billing;
+    }
+
+    /// Access the configured enterprise billing scope, if any.
+    #[cfg(feature = "enterprise")]
+    pub fn enterprise_billing(&self) -> Option<&EnterpriseBillingConfig> {
+        self.enterprise_billing.as_ref()
     }
 
     /// 获取 Provider
@@ -112,6 +165,10 @@ impl LLMClient {
         }
         if let Some(tokens) = self.config.default_max_tokens {
             builder = builder.max_tokens(tokens);
+        }
+        #[cfg(feature = "enterprise")]
+        {
+            builder = builder.with_optional_enterprise_billing(self.enterprise_billing.clone());
         }
 
         builder
@@ -197,6 +254,7 @@ pub struct ChatRequestBuilder {
     provider: Arc<dyn LLMProvider>,
     request: ChatCompletionRequest,
     tool_executor: Option<Arc<dyn ToolExecutor>>,
+    tool_context: Option<ToolContext>,
     max_tool_rounds: u32,
     /// Per-tool-call timeout duration. If a single tool execution exceeds
     /// this duration, it is cancelled and an error is returned for that call.
@@ -204,6 +262,10 @@ pub struct ChatRequestBuilder {
     // Retry configuration
     retry_policy: Option<LLMRetryPolicy>,
     retry_enabled: bool,
+    /// Optional enterprise billing scope inherited from the client or set
+    /// explicitly for this request.
+    #[cfg(feature = "enterprise")]
+    enterprise_billing: Option<EnterpriseBillingConfig>,
 }
 
 impl ChatRequestBuilder {
@@ -214,10 +276,110 @@ impl ChatRequestBuilder {
             provider,
             request: ChatCompletionRequest::new(model),
             tool_executor: None,
+            tool_context: None,
             max_tool_rounds: 10,
             tool_timeout: Duration::from_secs(30),
             retry_policy: None,
             retry_enabled: false,
+            #[cfg(feature = "enterprise")]
+            enterprise_billing: None,
+        }
+    }
+
+    /// Attach an enterprise billing scope to this request.
+    ///
+    /// The tenant/user may be overridden by a [`ToolContext`] attached with
+    /// [`ChatRequestBuilder::with_tool_context`] when it carries valid UUIDs.
+    #[cfg(feature = "enterprise")]
+    pub fn with_enterprise_billing(mut self, billing: EnterpriseBillingConfig) -> Self {
+        self.enterprise_billing = Some(billing);
+        self
+    }
+
+    /// Convenience helper attaching billing for an explicit tenant/user.
+    #[cfg(feature = "enterprise")]
+    pub fn with_billing_services(
+        self,
+        services: Arc<crate::enterprise::EnterpriseServices>,
+        tenant_id: uuid::Uuid,
+        user_id: Option<uuid::Uuid>,
+    ) -> Self {
+        self.with_enterprise_billing(EnterpriseBillingConfig::new(services, tenant_id, user_id))
+    }
+
+    /// Resolve the billing scope from a `ToolContext`, if it has a valid
+    /// tenant UUID.
+    #[cfg(feature = "enterprise")]
+    pub fn with_billing_context(
+        mut self,
+        services: Arc<crate::enterprise::EnterpriseServices>,
+        ctx: &ToolContext,
+    ) -> Self {
+        self.enterprise_billing = EnterpriseBillingConfig::from_tool_context(services, ctx);
+        self
+    }
+
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn with_optional_enterprise_billing(
+        mut self,
+        billing: Option<EnterpriseBillingConfig>,
+    ) -> Self {
+        self.enterprise_billing = billing;
+        self
+    }
+
+    #[cfg(feature = "enterprise")]
+    fn effective_enterprise_billing(&self) -> Option<EnterpriseBillingConfig> {
+        let mut billing = self.enterprise_billing.clone()?;
+        if let Some(ctx) = &self.tool_context {
+            billing.apply_tool_context(ctx);
+        }
+        Some(billing)
+    }
+
+    #[cfg(feature = "enterprise")]
+    async fn start_enterprise_meter(&self) -> LLMResult<Option<CallMeter>> {
+        let Some(billing) = self.effective_enterprise_billing() else {
+            return Ok(None);
+        };
+        let prompt_tokens = estimate_chat_request_prompt_tokens(&self.request);
+        let max_completion_tokens = self
+            .request
+            .max_tokens
+            .unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS);
+        billing
+            .start_meter(&self.request.model, prompt_tokens, max_completion_tokens)
+            .await
+            .map(Some)
+            .map_err(enterprise_error_to_llm_error)
+    }
+
+    #[cfg(feature = "enterprise")]
+    async fn settle_enterprise_meter(
+        meter: Option<CallMeter>,
+        response: &ChatCompletionResponse,
+    ) -> LLMResult<()> {
+        if let Some(meter) = meter {
+            let completion_tokens = estimate_chat_response_completion_tokens(response);
+            meter
+                .settle(completion_tokens)
+                .await
+                .map_err(enterprise_error_to_llm_error)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "enterprise")]
+    async fn fail_enterprise_meter(
+        meter: Option<CallMeter>,
+        status: UsageStatus,
+        reason: impl Into<String>,
+    ) {
+        if let Some(meter) = meter {
+            let reason = reason.into();
+            if let Err(err) = meter.fail(status, reason.clone()).await {
+                tracing::warn!(error = %err, reason = %reason, "enterprise LLM billing release failed");
+            }
         }
     }
 
@@ -309,6 +471,12 @@ impl ChatRequestBuilder {
         self
     }
 
+    /// Set the governance context propagated to tool calls.
+    pub fn with_tool_context(mut self, ctx: ToolContext) -> Self {
+        self.tool_context = Some(ctx);
+        self
+    }
+
     /// 设置最大工具调用轮数
     /// Set maximum tool call rounds
     pub fn max_tool_rounds(mut self, rounds: u32) -> Self {
@@ -338,6 +506,18 @@ impl ChatRequestBuilder {
     /// Set response format to JSON
     pub fn json_mode(mut self) -> Self {
         self.request.response_format = Some(ResponseFormat::json());
+        self
+    }
+
+    /// Set an explicit response format (text / json_object / json_schema).
+    pub fn response_format(mut self, format: ResponseFormat) -> Self {
+        self.request.response_format = Some(format);
+        self
+    }
+
+    /// Set a JSON Schema response format.
+    pub fn json_schema(mut self, schema: serde_json::Value) -> Self {
+        self.request.response_format = Some(ResponseFormat::json_schema(schema));
         self
     }
 
@@ -435,12 +615,31 @@ impl ChatRequestBuilder {
     /// 发送请求
     /// Send request
     pub async fn send(self) -> LLMResult<ChatCompletionResponse> {
-        if self.retry_enabled {
+        #[cfg(feature = "enterprise")]
+        let meter = self.start_enterprise_meter().await?;
+        let result = if self.retry_enabled {
             let policy = self.retry_policy.unwrap_or_default();
             let executor = crate::llm::retry::RetryExecutor::new(self.provider, policy);
             executor.chat(self.request).await
         } else {
             self.provider.chat(self.request).await
+        };
+        #[cfg(feature = "enterprise")]
+        {
+            match result {
+                Ok(response) => {
+                    Self::settle_enterprise_meter(meter, &response).await?;
+                    Ok(response)
+                }
+                Err(err) => {
+                    Self::fail_enterprise_meter(meter, UsageStatus::Failed, err.to_string()).await;
+                    Err(err)
+                }
+            }
+        }
+        #[cfg(not(feature = "enterprise"))]
+        {
+            result
         }
     }
 
@@ -448,7 +647,23 @@ impl ChatRequestBuilder {
     /// Send streaming request
     pub async fn send_stream(mut self) -> LLMResult<super::provider::ChatStream> {
         self.request.stream = Some(true);
-        self.provider.chat_stream(self.request).await
+        #[cfg(feature = "enterprise")]
+        let meter = self.start_enterprise_meter().await?;
+        let result = self.provider.chat_stream(self.request).await;
+        #[cfg(feature = "enterprise")]
+        {
+            match result {
+                Ok(stream) => Ok(wrap_chat_stream(stream, meter)),
+                Err(err) => {
+                    Self::fail_enterprise_meter(meter, UsageStatus::Failed, err.to_string()).await;
+                    Err(err)
+                }
+            }
+        }
+        #[cfg(not(feature = "enterprise"))]
+        {
+            result
+        }
     }
 
     /// 发送请求并自动执行工具调用
@@ -478,10 +693,37 @@ impl ChatRequestBuilder {
         }
 
         let max_rounds = self.max_tool_rounds;
+        let base_tool_context = self.tool_context.clone().unwrap_or_default();
         let mut round = 0;
 
         loop {
-            let response = self.provider.chat(self.request.clone()).await?;
+            #[cfg(feature = "enterprise")]
+            let meter = self.start_enterprise_meter().await?;
+            let response_result = self.provider.chat(self.request.clone()).await;
+            let response = {
+                #[cfg(feature = "enterprise")]
+                {
+                    match response_result {
+                        Ok(response) => {
+                            Self::settle_enterprise_meter(meter, &response).await?;
+                            response
+                        }
+                        Err(err) => {
+                            Self::fail_enterprise_meter(
+                                meter,
+                                UsageStatus::Failed,
+                                err.to_string(),
+                            )
+                            .await;
+                            return Err(err);
+                        }
+                    }
+                }
+                #[cfg(not(feature = "enterprise"))]
+                {
+                    response_result?
+                }
+            };
 
             // 检查是否有工具调用
             // Check for tool calls
@@ -511,9 +753,21 @@ impl ChatRequestBuilder {
                     let tool_args = &tool_call.function.arguments;
                     let timeout_dur = self.tool_timeout;
 
+                    let mut call_ctx = base_tool_context.clone();
+                    call_ctx.tool_call_id = Some(tool_call.id.clone());
+                    let timeout_deadline = chrono::Utc::now()
+                        + chrono::Duration::from_std(timeout_dur)
+                            .unwrap_or_else(|_| chrono::Duration::seconds(30));
+                    call_ctx.deadline = Some(
+                        call_ctx
+                            .deadline
+                            .map(|deadline| deadline.min(timeout_deadline))
+                            .unwrap_or(timeout_deadline),
+                    );
+
                     let result = match tokio::time::timeout(
                         timeout_dur,
-                        executor.execute(tool_name, tool_args),
+                        executor.execute_with_context(tool_name, tool_args, &call_ctx),
                     )
                     .await
                     {
@@ -578,6 +832,8 @@ pub struct ChatSession {
     /// 工具执行器
     /// Tool executor
     tool_executor: Option<Arc<dyn ToolExecutor>>,
+    /// Governance context propagated to tool calls
+    tool_context: Option<ToolContext>,
     /// 会话创建时间
     /// Session creation time
     created_at: chrono::DateTime<chrono::Utc>,
@@ -648,6 +904,18 @@ impl ChatSession {
         )
     }
 
+    /// Replace or clear enterprise billing on this session's client.
+    #[cfg(feature = "enterprise")]
+    pub fn set_enterprise_billing(&mut self, billing: Option<EnterpriseBillingConfig>) {
+        self.client.set_enterprise_billing(billing);
+    }
+
+    /// Access the enterprise billing scope used by this session.
+    #[cfg(feature = "enterprise")]
+    pub fn enterprise_billing(&self) -> Option<&EnterpriseBillingConfig> {
+        self.client.enterprise_billing()
+    }
+
     /// 使用指定 UUID 创建会话
     /// Create session with specified UUID
     pub fn with_id(session_id: uuid::Uuid, client: LLMClient) -> Self {
@@ -664,6 +932,7 @@ impl ChatSession {
             system_prompt: None,
             tools: Vec::new(),
             tool_executor: None,
+            tool_context: None,
             created_at: chrono::Utc::now(),
             metadata: std::collections::HashMap::new(),
             message_store: store.clone(),
@@ -708,6 +977,7 @@ impl ChatSession {
             system_prompt: None,
             tools: Vec::new(),
             tool_executor: None,
+            tool_context: None,
             created_at: chrono::Utc::now(),
             metadata: std::collections::HashMap::new(),
             message_store,
@@ -922,7 +1192,8 @@ impl ChatSession {
             messages,
             system_prompt: None, // System prompt is not stored in messages
             tools: Vec::new(),   // Tools are not persisted yet
-            tool_executor: None, // Tool executor is not persisted
+            tool_executor: None,
+            tool_context: None,
             created_at: db_session.create_time,
             metadata: db_session
                 .metadata
@@ -1015,6 +1286,17 @@ impl ChatSession {
     pub fn with_tool_executor(mut self, executor: Arc<dyn ToolExecutor>) -> Self {
         self.tool_executor = Some(executor);
         self
+    }
+
+    /// Set the governance context propagated to tool calls.
+    pub fn with_tool_context(mut self, ctx: ToolContext) -> Self {
+        self.tool_context = Some(ctx);
+        self
+    }
+
+    /// Replace the governance context used for tool calls.
+    pub fn set_tool_context(&mut self, ctx: Option<ToolContext>) {
+        self.tool_context = ctx;
     }
 
     /// Configure token-budget-aware compression for this session.
@@ -1296,6 +1578,9 @@ impl ChatSession {
             }
 
             builder = builder.with_tool_executor(executor.clone());
+            if let Some(ref ctx) = self.tool_context {
+                builder = builder.with_tool_context(ctx.clone());
+            }
         }
 
         // OTel span for the provider call (feature-gated).
@@ -1329,8 +1614,11 @@ impl ChatSession {
         }
 
         #[cfg(not(feature = "otel-tracing"))]
-        fn __make_otel_span(_client: &LLMClient, _session_id: uuid::Uuid) -> () {
-            ()
+        struct __DisabledOtelSpan;
+
+        #[cfg(not(feature = "otel-tracing"))]
+        fn __make_otel_span(_client: &LLMClient, _session_id: uuid::Uuid) -> __DisabledOtelSpan {
+            __DisabledOtelSpan
         }
 
         let mut __otel_span = __make_otel_span(&self.client, self.session_id);
@@ -1375,7 +1663,7 @@ impl ChatSession {
         }
 
         #[cfg(not(feature = "otel-tracing"))]
-        fn __end_otel_span(_span: &mut (), _response: &ChatCompletionResponse) {}
+        fn __end_otel_span(_span: &mut __DisabledOtelSpan, _response: &ChatCompletionResponse) {}
 
         __end_otel_span(&mut __otel_span, &response);
 
@@ -1931,6 +2219,242 @@ mod tests {
             session.messages().len() >= 6,
             "no messages should be dropped when trigger=0"
         );
+    }
+
+    #[derive(Default)]
+    struct RecordingNeedsContextExecutor {
+        seen: Mutex<Vec<ToolContext>>,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for RecordingNeedsContextExecutor {
+        async fn execute(&self, _name: &str, _arguments: &str) -> LLMResult<String> {
+            Ok("\"legacy\"".to_string())
+        }
+
+        async fn execute_with_context(
+            &self,
+            name: &str,
+            arguments: &str,
+            ctx: &ToolContext,
+        ) -> LLMResult<String> {
+            assert_eq!(name, "echo");
+            assert_eq!(arguments, r#"{"message":"hi"}"#);
+            self.seen.lock().unwrap().push(ctx.clone());
+            Ok("{\"ok\":true}".to_string())
+        }
+
+        async fn available_tools(&self) -> LLMResult<Vec<Tool>> {
+            Ok(vec![Tool::function(
+                "echo",
+                "Echo a message",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "message": { "type": "string" } }
+                }),
+            )])
+        }
+    }
+
+    struct ToolCallingProvider {
+        calls: Mutex<usize>,
+        requests: Mutex<Vec<ChatCompletionRequest>>,
+    }
+
+    impl ToolCallingProvider {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(0),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<ChatCompletionRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl LLMProvider for ToolCallingProvider {
+        fn name(&self) -> &str {
+            "mock-tools"
+        }
+
+        fn default_model(&self) -> &str {
+            "mock-model"
+        }
+
+        async fn chat(&self, request: ChatCompletionRequest) -> LLMResult<ChatCompletionResponse> {
+            self.requests.lock().unwrap().push(request);
+            let mut calls = self.calls.lock().unwrap();
+            let message = if *calls == 0 {
+                ChatMessage {
+                    role: Role::Assistant,
+                    content: None,
+                    name: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call-1".to_string(),
+                        call_type: "function".to_string(),
+                        function: FunctionCall {
+                            name: "echo".to_string(),
+                            arguments: r#"{"message":"hi"}"#.to_string(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                }
+            } else {
+                ChatMessage::assistant("done")
+            };
+            *calls += 1;
+            Ok(ChatCompletionResponse {
+                id: "resp-tools".to_string(),
+                object: "chat.completion".to_string(),
+                created: 1,
+                model: "mock-model".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message,
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                usage: None,
+                system_fingerprint: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn send_with_tools_propagates_tool_context_call_id_and_deadline() {
+        let provider = Arc::new(ToolCallingProvider::new());
+        let client = LLMClient::new(provider.clone());
+        let executor = Arc::new(RecordingNeedsContextExecutor::default());
+        let base_ctx = ToolContext::new()
+            .with_tenant("tenant-1")
+            .with_user("user-1")
+            .with_session("session-1")
+            .with_task("task-1")
+            .with_permission("data:read");
+
+        let before = chrono::Utc::now();
+        let response = client
+            .chat()
+            .user("go")
+            .with_tool_executor(executor.clone())
+            .with_tool_context(base_ctx.clone())
+            .tool_timeout(Duration::from_secs(5))
+            .send_with_tools()
+            .await
+            .unwrap();
+        assert_eq!(response.content(), Some("done"));
+
+        let seen = executor.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let call_ctx = &seen[0];
+        assert_eq!(call_ctx.tenant_id.as_deref(), Some("tenant-1"));
+        assert_eq!(call_ctx.user_id.as_deref(), Some("user-1"));
+        assert_eq!(call_ctx.session_id.as_deref(), Some("session-1"));
+        assert_eq!(call_ctx.task_id.as_deref(), Some("task-1"));
+        assert!(call_ctx.has_permission("data:read"));
+        assert_eq!(call_ctx.tool_call_id.as_deref(), Some("call-1"));
+        let deadline = call_ctx.deadline.expect("deadline should be set");
+        assert!(deadline > before);
+        assert!(deadline <= chrono::Utc::now() + chrono::Duration::seconds(6));
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let tool_message = requests[1].messages.last().expect("tool result message");
+        assert_eq!(tool_message.tool_call_id.as_deref(), Some("call-1"));
+        assert!(
+            tool_message
+                .text_content()
+                .is_some_and(|text| text.contains("\"ok\":true")),
+            "tool result should be forwarded to the model"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_session_propagates_tool_context_to_tool_calls() {
+        let provider = Arc::new(ToolCallingProvider::new());
+        let client = LLMClient::new(provider.clone());
+        let executor = Arc::new(RecordingNeedsContextExecutor::default());
+        let ctx = ToolContext::new()
+            .with_tenant("tenant-session")
+            .with_user("user-session");
+
+        let mut session = ChatSession::with_id(uuid::Uuid::now_v7(), client)
+            .with_tool_executor(executor.clone())
+            .with_tool_context(ctx);
+        let content = session.send("hello").await.unwrap();
+        assert_eq!(content, "done");
+
+        let seen = executor.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].tenant_id.as_deref(), Some("tenant-session"));
+        assert_eq!(seen[0].user_id.as_deref(), Some("user-session"));
+        assert_eq!(seen[0].tool_call_id.as_deref(), Some("call-1"));
+
+        // Legacy send_with_tools without context still works via execute_with_context
+        // defaults when the executor does not require fields.
+        let second_provider = Arc::new(ToolCallingProvider::new());
+        let executor = Arc::new(RecordingNeedsContextExecutor::default());
+        let mut session =
+            ChatSession::with_id(uuid::Uuid::now_v7(), LLMClient::new(second_provider))
+                .with_tool_executor(executor.clone());
+        let content = session.send("hello again").await.unwrap();
+        assert_eq!(content, "done");
+        let seen = executor.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].tenant_id, None);
+        assert_eq!(seen[0].tool_call_id.as_deref(), Some("call-1"));
+    }
+
+    #[tokio::test]
+    async fn chat_builder_applies_json_schema_and_response_format() {
+        let provider = Arc::new(MockProvider::new("model", Some("{}")));
+        let client = LLMClient::new(provider.clone());
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+
+        let _ = client
+            .chat()
+            .user("hi")
+            .json_schema(schema.clone())
+            .send()
+            .await
+            .unwrap();
+        let req = provider
+            .last_request
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("request captured");
+        let format = req.response_format.expect("response format");
+        assert_eq!(format.format_type, "json_schema");
+        assert_eq!(format.json_schema, Some(schema.clone()));
+
+        let _ = client
+            .chat()
+            .user("hi")
+            .response_format(ResponseFormat::json())
+            .send()
+            .await
+            .unwrap();
+        let req = provider.last_request.lock().unwrap().clone().unwrap();
+        assert_eq!(req.response_format.unwrap().format_type, "json_object");
+
+        let _ = client
+            .chat()
+            .user("hi")
+            .response_format(ResponseFormat::text())
+            .send()
+            .await
+            .unwrap();
+        let req = provider.last_request.lock().unwrap().clone().unwrap();
+        assert_eq!(req.response_format.unwrap().format_type, "text");
     }
 }
 

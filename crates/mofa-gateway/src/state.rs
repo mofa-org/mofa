@@ -2,7 +2,13 @@
 
 use crate::inference_bridge::InferenceBridge;
 use crate::middleware::RateLimiter;
+#[cfg(feature = "enterprise")]
+use mofa_foundation::data::PostgresDataSourceService;
+#[cfg(feature = "enterprise")]
+use mofa_foundation::enterprise::EnterpriseServices;
 use mofa_foundation::inference::OrchestratorConfig;
+#[cfg(feature = "enterprise")]
+use mofa_foundation::workflow::WorkflowRuntime;
 use mofa_kernel::ObjectStore;
 use mofa_runtime::agent::registry::AgentRegistry;
 use std::sync::Arc;
@@ -33,6 +39,18 @@ pub struct AppState {
     /// bridge was configured via `GatewayServer::with_socket_io`.
     #[cfg(feature = "socketio")]
     pub socketio: Option<(socketioxide::SocketIo, String)>,
+    /// Optional enterprise billing services. `None` disables the enterprise
+    /// API routes (they return `501 Not Implemented`).
+    #[cfg(feature = "enterprise")]
+    pub enterprise: Option<Arc<EnterpriseServices>>,
+    /// Optional durable workflow runtime. `None` disables workflow API routes
+    /// (they return `501 Not Implemented`).
+    #[cfg(feature = "enterprise")]
+    pub workflow: Option<Arc<WorkflowRuntime>>,
+    /// Optional tenant-scoped data source service for the data source API and
+    /// `sql` workflow nodes.
+    #[cfg(feature = "enterprise")]
+    pub data_sources: Option<Arc<PostgresDataSourceService>>,
 }
 
 impl AppState {
@@ -46,6 +64,12 @@ impl AppState {
             max_upload_bytes: None,
             #[cfg(feature = "socketio")]
             socketio: None,
+            #[cfg(feature = "enterprise")]
+            enterprise: None,
+            #[cfg(feature = "enterprise")]
+            workflow: None,
+            #[cfg(feature = "enterprise")]
+            data_sources: None,
         }
     }
 
@@ -64,12 +88,39 @@ impl AppState {
             max_upload_bytes: None,
             #[cfg(feature = "socketio")]
             socketio: None,
+            #[cfg(feature = "enterprise")]
+            enterprise: None,
+            #[cfg(feature = "enterprise")]
+            workflow: None,
+            #[cfg(feature = "enterprise")]
+            data_sources: None,
         }
     }
 
     /// Set the maximum allowed upload size in bytes.
     pub fn with_max_upload_bytes(mut self, max_bytes: u64) -> Self {
         self.max_upload_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Attach enterprise billing services to this state.
+    #[cfg(feature = "enterprise")]
+    pub fn with_enterprise(mut self, services: Arc<EnterpriseServices>) -> Self {
+        self.enterprise = Some(services);
+        self
+    }
+
+    /// Attach a durable workflow runtime to this state.
+    #[cfg(feature = "enterprise")]
+    pub fn with_workflow(mut self, runtime: Arc<WorkflowRuntime>) -> Self {
+        self.workflow = Some(runtime);
+        self
+    }
+
+    /// Attach a data source service to this state.
+    #[cfg(feature = "enterprise")]
+    pub fn with_data_sources(mut self, data_sources: Arc<PostgresDataSourceService>) -> Self {
+        self.data_sources = Some(data_sources);
         self
     }
 

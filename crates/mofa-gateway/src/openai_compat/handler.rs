@@ -50,6 +50,11 @@ pub struct AppState {
     pub available_models: Vec<String>,
     /// Optional static API key for authentication.
     pub api_key: Option<String>,
+    /// Optional enterprise billing services. When present, API keys are
+    /// authenticated against the enterprise identity store and every call is
+    /// priced, budget-checked, held and settled against credits.
+    #[cfg(feature = "enterprise")]
+    pub enterprise: Option<Arc<mofa_foundation::enterprise::EnterpriseServices>>,
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -89,7 +94,7 @@ fn mofa_headers(backend: &str, latency_ms: u64) -> HeaderMap {
 ///
 /// Uses integer arithmetic to avoid f32 precision loss on strings
 /// longer than ~16 MB (2^24 bytes, the f32 mantissa limit).
-fn estimate_tokens(s: &str) -> u32 {
+pub(crate) fn estimate_tokens(s: &str) -> u32 {
     // (len + 3) / 4 is the ceiling-division equivalent of (len as f32 / 4.0).ceil()
     u32::try_from((s.len() + 3) / 4).unwrap_or(u32::MAX)
 }
@@ -117,6 +122,81 @@ async fn check_rate_limit(
         let body = GatewayErrorBody::rate_limited();
         let response = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
         Some(response)
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Enterprise authentication & metering (feature = "enterprise")
+// ──────────────────────────────────────────────────────────────────────────────
+
+#[cfg(feature = "enterprise")]
+pub(crate) mod billing {
+    use super::*;
+    use mofa_kernel::enterprise::EnterpriseError;
+
+    pub(crate) use mofa_foundation::enterprise::metering::{
+        CallMeter, MeteredStream, estimate_completion_tokens,
+        estimate_tokens as shared_estimate_tokens, infer_provider,
+    };
+
+    /// Extract an API key from `Authorization: Bearer` or `X-API-Key`.
+    pub(crate) fn extract_api_key(headers: &HeaderMap) -> Option<String> {
+        if let Some(auth) = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(token) = auth
+                .strip_prefix("Bearer ")
+                .or_else(|| auth.strip_prefix("bearer "))
+            {
+                let token = token.trim();
+                if !token.is_empty() {
+                    return Some(token.to_string());
+                }
+            }
+        }
+        headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    /// Map an enterprise error to an OpenAI-style error response.
+    pub(crate) fn error_response(err: EnterpriseError) -> Response {
+        let (status, kind) = match &err {
+            EnterpriseError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "authentication_error"),
+            EnterpriseError::Forbidden(_) => (StatusCode::FORBIDDEN, "permission_error"),
+            EnterpriseError::InsufficientCredits { .. } => {
+                (StatusCode::PAYMENT_REQUIRED, "insufficient_credits")
+            }
+            EnterpriseError::BudgetExceeded(_) => (StatusCode::FORBIDDEN, "budget_exceeded"),
+            EnterpriseError::PriceNotFound { .. } => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "price_not_found")
+            }
+            EnterpriseError::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_request_error"),
+            EnterpriseError::IdempotencyConflict(_) | EnterpriseError::AlreadyExists(_) => {
+                (StatusCode::CONFLICT, "conflict_error")
+            }
+            _ => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+        };
+        let body = GatewayErrorBody::new(err.to_string(), kind);
+        (status, Json(body)).into_response()
+    }
+
+    /// Build the metering wrapper for a token stream when enterprise services
+    /// and an authenticated tenant context are present.
+    pub(crate) fn wrap_stream(
+        stream: mofa_kernel::llm::streaming::BoxTokenStream,
+        meter: Option<CallMeter>,
+    ) -> mofa_kernel::llm::streaming::BoxTokenStream {
+        mofa_foundation::enterprise::metering::wrap_stream(stream, meter)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn shared_token_estimate(value: &str) -> u32 {
+        shared_estimate_tokens(value)
     }
 }
 
@@ -158,7 +238,35 @@ pub async fn chat_completions(
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
     // ── Authentication ────────────────────────────────────────────────────────
-    if let Some(expected_key) = &state.api_key {
+    #[cfg(feature = "enterprise")]
+    let mut enterprise_tenant = None;
+    #[cfg(feature = "enterprise")]
+    let mut enterprise_services = None;
+
+    #[cfg(feature = "enterprise")]
+    if let Some(services) = &state.enterprise {
+        let Some(raw_key) = billing::extract_api_key(&headers_map) else {
+            let err = GatewayErrorBody::new(
+                "Missing API key (Authorization: Bearer or X-API-Key)",
+                "authentication_error",
+            );
+            return (StatusCode::UNAUTHORIZED, Json(err)).into_response();
+        };
+        match services.identity.authenticate(&raw_key).await {
+            Ok(ctx) => {
+                enterprise_tenant = Some(ctx);
+                enterprise_services = Some(services.clone());
+            }
+            Err(err) => return billing::error_response(err),
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    let enterprise_configured = state.enterprise.is_some();
+    #[cfg(not(feature = "enterprise"))]
+    let enterprise_configured = false;
+
+    if !enterprise_configured && let Some(expected_key) = &state.api_key {
         let auth_header = headers_map
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok())
@@ -199,6 +307,32 @@ pub async fn chat_completions(
     let inference_req =
         InferenceRequest::new(&req.model, &prompt, 7168).with_priority(req.priority());
 
+    // ── Enterprise price/budget check and credit hold ─────────────────────────
+    #[cfg(feature = "enterprise")]
+    let mut meter = match (enterprise_services.as_ref(), enterprise_tenant.as_ref()) {
+        (Some(services), Some(tenant)) => {
+            let prompt_tokens = estimate_tokens(&prompt);
+            let max_completion_tokens = req.max_tokens.unwrap_or(4096);
+            match billing::CallMeter::start(
+                services.clone(),
+                tenant.tenant_id,
+                tenant.user_id,
+                &req.model,
+                prompt_tokens,
+                max_completion_tokens,
+            )
+            .await
+            {
+                Ok(meter) => Some(meter),
+                Err(err) => return billing::error_response(err),
+            }
+        }
+        _ => None,
+    };
+    #[cfg(not(feature = "enterprise"))]
+    let mut meter: Option<()> = None;
+    let _ = &meter;
+
     // ── Invoke orchestrator ───────────────────────────────────────────────────
     let start = Instant::now();
     if req.stream {
@@ -213,9 +347,20 @@ pub async fn chat_completions(
         let headers = mofa_headers(&backend_label, latency_ms);
 
         if let RoutedBackend::Rejected { reason } = result.routed_to {
+            #[cfg(feature = "enterprise")]
+            if let Some(meter) = meter.take() {
+                let _ = meter
+                    .fail(
+                        mofa_kernel::enterprise::UsageStatus::Failed,
+                        format!("backend rejected: {reason}"),
+                    )
+                    .await;
+            }
             return build_rejected_response(reason, headers);
         }
 
+        #[cfg(feature = "enterprise")]
+        let token_stream = billing::wrap_stream(token_stream, meter.take());
         build_streaming_response(token_stream, model_used, headers)
     } else {
         let result = {
@@ -230,9 +375,26 @@ pub async fn chat_completions(
         let headers = mofa_headers(&backend_label, latency_ms);
 
         if let RoutedBackend::Rejected { reason } = result.routed_to {
+            #[cfg(feature = "enterprise")]
+            if let Some(meter) = meter.take() {
+                let _ = meter
+                    .fail(
+                        mofa_kernel::enterprise::UsageStatus::Failed,
+                        format!("backend rejected: {reason}"),
+                    )
+                    .await;
+            }
             return build_rejected_response(reason, headers);
         }
 
+        let completion_tokens = estimate_tokens(&output_text);
+        #[cfg(feature = "enterprise")]
+        if let Some(meter) = meter.take()
+            && let Err(err) = meter.settle(completion_tokens).await
+        {
+            return billing::error_response(err);
+        }
+        let _ = completion_tokens;
         build_nstream_response(output_text, model_used, prompt, headers)
     }
 }
@@ -321,6 +483,8 @@ mod tests {
             limiter,
             available_models: vec!["mofa-local".to_string(), "gpt-4o".to_string()],
             api_key: None,
+            #[cfg(feature = "enterprise")]
+            enterprise: None,
         }
     }
 
@@ -343,6 +507,8 @@ mod tests {
             limiter,
             available_models: vec!["mofa-local".to_string()],
             api_key: None,
+            #[cfg(feature = "enterprise")]
+            enterprise: None,
         }
     }
 

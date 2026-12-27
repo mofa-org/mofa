@@ -60,9 +60,11 @@ pub mod workflow;
 pub use workflow::{
     CircuitBreakerState, CircuitState, Command, CompiledGraph, ControlFlow, DebugEvent,
     DebugSession, END, EdgeTarget, GraphConfig, GraphState, JsonState, NodeFunc, NodePolicy,
-    Reducer, ReducerType, RemainingSteps, RetryCondition, RuntimeContext, START, SendCommand,
-    SessionRecorder, StateGraph, StateSchema, StateUpdate, StepResult, StreamEvent,
-    TelemetryEmitter,
+    NodeRunStatus, Reducer, ReducerType, RemainingSteps, RetryCondition, RuntimeContext, START,
+    SendCommand, SessionRecorder, StateGraph, StateSchema, StateUpdate, StepResult, StreamEvent,
+    TelemetryEmitter, WorkflowCheckpoint, WorkflowDefinitionRecord, WorkflowEvent, WorkflowNodeRun,
+    WorkflowRun, WorkflowRunStatus, WorkflowRuntimeError, WorkflowRuntimeResult,
+    WorkflowRuntimeStore,
 };
 pub mod llm;
 // Metrics traits for monitoring integration
@@ -84,6 +86,18 @@ pub mod pricing;
 
 // Budget configuration & enforcement
 pub mod budget;
+
+// Enterprise identity, metering, credits, billing and payment contracts
+pub mod enterprise;
+pub use enterprise::{EnterpriseError, EnterpriseResult, EnterpriseStore, TenantContext};
+
+// Tenant-scoped data source and SQL execution contracts
+pub mod data;
+pub use data::{
+    ColumnInfo, DataError, DataResult, DataSourceKind, DataSourceRecord, DataSourceStore,
+    SecretResolver, SqlBatchRequest, SqlExecutor, SqlMode, SqlRequest, SqlResult, SqlStatement,
+    TableInfo,
+};
 
 // Structured output parsing with JSON schema validation
 pub mod structured_output;

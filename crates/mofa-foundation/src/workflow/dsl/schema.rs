@@ -3,6 +3,7 @@
 //! Defines the data structures for declarative workflow configuration.
 
 use crate::workflow::node::NodeType;
+use mofa_kernel::agent::components::governance::ToolApprovalStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -73,6 +74,14 @@ pub struct WorkflowConfig {
     /// Retry policy for all nodes
     #[serde(default)]
     pub retry_policy: Option<RetryPolicy>,
+
+    /// Optional JSON Schema validated against the run input.
+    #[serde(default)]
+    pub input_schema: Option<serde_json::Value>,
+
+    /// Optional JSON Schema validated against the workflow output.
+    #[serde(default)]
+    pub output_schema: Option<serde_json::Value>,
 }
 
 impl Default for WorkflowConfig {
@@ -82,6 +91,8 @@ impl Default for WorkflowConfig {
             default_timeout_ms: default_timeout(),
             enable_checkpoints: false,
             retry_policy: None,
+            input_schema: None,
+            output_schema: None,
         }
     }
 }
@@ -259,6 +270,10 @@ pub struct EdgeDefinition {
     /// Edge label (optional)
     #[serde(default)]
     pub label: Option<String>,
+
+    /// Edge kind: `normal`, `conditional`, `error`, `compensation` or `default`.
+    #[serde(default)]
+    pub edge_type: Option<String>,
 }
 
 /// LLM Agent configuration
@@ -303,11 +318,22 @@ pub enum AgentRef {
     Inline(Box<LlmAgentConfig>),
 }
 
+/// SQL execution mode for DSL SQL tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SqlTaskMode {
+    /// Read-only query.
+    Read,
+    /// Write statement (requires a write-enabled data source).
+    Write,
+}
+
 /// Task executor definition
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "executor_type", rename_all = "snake_case")]
 pub enum TaskExecutorDef {
-    /// Function executor (for code-defined tasks)
+    /// Function executor (registered on the engine).
     Function { function: String },
 
     /// HTTP request executor
@@ -315,13 +341,64 @@ pub enum TaskExecutorDef {
         url: String,
         #[serde(default)]
         method: Option<String>,
+        /// Request headers (values are template rendered).
+        #[serde(default)]
+        headers: HashMap<String, String>,
+        /// Optional JSON/string request body (template rendered).
+        #[serde(default)]
+        body: Option<serde_json::Value>,
+        /// Per-request timeout override.
+        #[serde(default)]
+        timeout_ms: Option<u64>,
     },
 
     /// Script executor (Rhai)
     Script { script: String },
 
+    /// Parameterized SQL executor backed by a tenant data source.
+    Sql {
+        data_source_id: String,
+        query: String,
+        #[serde(default)]
+        params: Vec<serde_json::Value>,
+        #[serde(default)]
+        mode: Option<SqlTaskMode>,
+        #[serde(default)]
+        max_rows: Option<u32>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+
+    /// Governed tool executor backed by a [`mofa_plugins::ToolPlugin`] injected
+    /// into the durable workflow runtime.
+    Tool {
+        /// Registered tool name.
+        #[serde(alias = "tool")]
+        tool_name: String,
+        /// Tool arguments (template rendered).
+        #[serde(default = "default_tool_arguments")]
+        arguments: serde_json::Value,
+        /// Permissions granted to the tool call context.
+        #[serde(default)]
+        permissions: Vec<String>,
+        /// Optional approval status carried by the tool call context.
+        #[serde(default, alias = "approval_status")]
+        approval: Option<ToolApprovalStatus>,
+        /// Per-call timeout override in milliseconds.
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        /// Optional outbox topic; when set, successful calls enqueue an outbox
+        /// entry through the governor.
+        #[serde(default)]
+        outbox_topic: Option<String>,
+    },
+
     /// No-op executor (for testing)
     None,
+}
+
+fn default_tool_arguments() -> serde_json::Value {
+    serde_json::json!({})
 }
 
 /// Condition definition
@@ -386,6 +463,22 @@ pub struct NodeConfigDef {
     /// Custom metadata
     #[serde(default)]
     pub metadata: HashMap<String, String>,
+
+    /// Route to this node when execution fails (compensation/error handler).
+    #[serde(default)]
+    pub on_error: Option<String>,
+
+    /// Optional JSON Schema validated against this node's output.
+    #[serde(default)]
+    pub output_schema: Option<serde_json::Value>,
+
+    /// Optional per-node input schema.
+    #[serde(default)]
+    pub input_schema: Option<serde_json::Value>,
+
+    /// Maximum retry attempts for this node (overrides retry_policy when set).
+    #[serde(default)]
+    pub max_retries: Option<u32>,
 }
 
 /// Retry policy configuration

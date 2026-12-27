@@ -45,6 +45,7 @@ pub mod context;
 pub mod graph;
 pub mod policy;
 pub mod reducer;
+pub mod runtime;
 pub mod state;
 pub mod telemetry;
 
@@ -56,5 +57,10 @@ pub use graph::{
 };
 pub use policy::{CircuitBreakerState, CircuitState, NodePolicy, RetryCondition};
 pub use reducer::{Reducer, ReducerType, StateUpdate};
+pub use runtime::{
+    NodeRunStatus, WorkflowCheckpoint, WorkflowDefinitionRecord, WorkflowEvent, WorkflowNodeRun,
+    WorkflowRun, WorkflowRunStatus, WorkflowRuntimeError, WorkflowRuntimeResult,
+    WorkflowRuntimeStore, WorkflowVersionInfo,
+};
 pub use state::{GraphState, JsonState, StateSchema};
 pub use telemetry::{DebugEvent, DebugSession, SessionRecorder, TelemetryEmitter};

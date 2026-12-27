@@ -15,7 +15,7 @@ pub mod filesystem;
 pub mod http;
 pub mod json;
 pub mod medical_knowledge;
-mod postgres;
+pub mod postgres;
 pub mod response_optimizer;
 pub mod rhai;
 pub mod shell;
@@ -28,6 +28,10 @@ pub use filesystem::FileSystemTool;
 pub use http::HttpRequestTool;
 pub use json::JsonTool;
 pub use medical_knowledge::MedicalKnowledgeTool;
+pub use postgres::{
+    DATA_READ_PERMISSION, DATA_WRITE_PERMISSION, PostgresExecuteTool, PostgresQueryTool,
+    PostgresSchemaTool, PostgresToolAdapter, PostgresToolLimits,
+};
 pub use response_optimizer::ResponseOptimizerTool;
 pub use rhai::RhaiScriptTool;
 pub use shell::ShellCommandTool;

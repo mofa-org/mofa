@@ -1,0 +1,17 @@
+[package]
+name = "enterprise_closed_loop"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+mofa-sdk = { path = "../../crates/mofa-sdk", features = ["enterprise"] }
+
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

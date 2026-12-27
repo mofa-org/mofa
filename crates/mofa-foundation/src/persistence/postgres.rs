@@ -597,6 +597,10 @@ impl ApiCallStore for PostgresStore {
         let mut params: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
         let mut param_count = 0;
 
+        if filter.tenant_id.is_some() {
+            param_count += 1;
+            sql.push_str(&format!(" AND tenant_id = ${}", param_count));
+        }
         if filter.user_id.is_some() {
             param_count += 1;
             sql.push_str(&format!(" AND user_id = ${}", param_count));
@@ -637,6 +641,9 @@ impl ApiCallStore for PostgresStore {
 
         let mut query = sqlx::query(&sql);
 
+        if let Some(tenant_id) = filter.tenant_id {
+            query = query.bind(tenant_id);
+        }
         if let Some(user_id) = filter.user_id {
             query = query.bind(user_id);
         }
@@ -688,6 +695,10 @@ impl ApiCallStore for PostgresStore {
 
         let mut param_count = 0;
 
+        if filter.tenant_id.is_some() {
+            param_count += 1;
+            sql.push_str(&format!(" AND tenant_id = ${}", param_count));
+        }
         if filter.user_id.is_some() {
             param_count += 1;
             sql.push_str(&format!(" AND user_id = ${}", param_count));
@@ -711,6 +722,9 @@ impl ApiCallStore for PostgresStore {
 
         let mut query = sqlx::query(&sql);
 
+        if let Some(tenant_id) = filter.tenant_id {
+            query = query.bind(tenant_id);
+        }
         if let Some(user_id) = filter.user_id {
             query = query.bind(user_id);
         }

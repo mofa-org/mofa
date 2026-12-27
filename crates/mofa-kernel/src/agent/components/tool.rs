@@ -4,6 +4,7 @@
 //! 定义统一的工具接口，合并 ToolExecutor 和 ReActTool
 //! Defines a unified tool interface, merging ToolExecutor and ReActTool
 
+use crate::agent::components::governance::ToolContext;
 use crate::agent::context::AgentContext;
 use crate::agent::error::{AgentError, AgentResult};
 use async_trait::async_trait;
@@ -93,6 +94,31 @@ where
         false
     }
 
+    /// Permissions required before this tool may execute.
+    fn required_permissions(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Whether calls with an idempotency key should be replayed instead of
+    /// re-executed.
+    fn idempotent(&self) -> bool {
+        false
+    }
+
+    /// Execute the tool with an explicit governance context.
+    ///
+    /// The default implementation ignores the governance context and
+    /// delegates to [`Tool::execute`] for backward compatibility.
+    async fn execute_with_context(
+        &self,
+        input: ToolInput<Args>,
+        ctx: &AgentContext,
+        tool_ctx: &ToolContext,
+    ) -> ToolResult<Out> {
+        let _ = tool_ctx;
+        self.execute(input, ctx).await
+    }
+
     /// 转换为 LLM Tool 格式
     /// Convert to LLM Tool format
     fn to_llm_tool(&self) -> LLMTool {
@@ -113,7 +139,12 @@ pub struct ToolInput<Args = serde_json::Value> {
     pub arguments: Args,
     /// 原始输入 (可选)
     /// Raw input (optional)
+    #[serde(default)]
     pub raw_input: Option<String>,
+    /// Tool governance context (optional, backward compatible)
+    /// 工具治理上下文（可选，向后兼容）
+    #[serde(default)]
+    pub context: Option<ToolContext>,
 }
 
 impl<Args> ToolInput<Args> {
@@ -122,11 +153,33 @@ impl<Args> ToolInput<Args> {
         Self {
             arguments,
             raw_input: None,
+            context: None,
         }
     }
 
     pub fn args(&self) -> &Args {
         &self.arguments
+    }
+
+    /// Attach a governance context.
+    pub fn with_context(mut self, context: ToolContext) -> Self {
+        self.context = Some(context);
+        self
+    }
+
+    /// Get the attached governance context, if any.
+    pub fn context(&self) -> Option<&ToolContext> {
+        self.context.as_ref()
+    }
+
+    /// Get mutable access to the attached governance context.
+    pub fn context_mut(&mut self) -> Option<&mut ToolContext> {
+        self.context.as_mut()
+    }
+
+    /// Set or clear the governance context.
+    pub fn set_context(&mut self, context: Option<ToolContext>) {
+        self.context = context;
     }
 }
 
@@ -137,6 +190,7 @@ impl ToolInput<serde_json::Value> {
         Self {
             arguments,
             raw_input: None,
+            context: None,
         }
     }
 
@@ -147,6 +201,7 @@ impl ToolInput<serde_json::Value> {
         Self {
             arguments: serde_json::Value::String(raw.clone()),
             raw_input: Some(raw),
+            context: None,
         }
     }
 
@@ -416,9 +471,25 @@ pub trait DynTool: Send + Sync {
         input: serde_json::Value,
         ctx: &AgentContext,
     ) -> AgentResult<serde_json::Value>;
+    /// Execute dynamically with an explicit governance context.
+    async fn execute_dynamic_with_context(
+        &self,
+        input: serde_json::Value,
+        ctx: &AgentContext,
+        tool_ctx: &ToolContext,
+    ) -> AgentResult<serde_json::Value> {
+        let _ = tool_ctx;
+        self.execute_dynamic(input, ctx).await
+    }
     fn metadata(&self) -> ToolMetadata;
     fn validate_dynamic_input(&self, input: &serde_json::Value) -> AgentResult<()>;
     fn requires_confirmation(&self) -> bool;
+    fn required_permissions(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn idempotent(&self) -> bool {
+        false
+    }
     fn to_llm_tool(&self) -> LLMTool;
 }
 
@@ -469,6 +540,12 @@ where
     fn requires_confirmation(&self) -> bool {
         Tool::requires_confirmation(&*self.tool)
     }
+    fn required_permissions(&self) -> Vec<String> {
+        Tool::required_permissions(&*self.tool)
+    }
+    fn idempotent(&self) -> bool {
+        Tool::idempotent(&*self.tool)
+    }
     fn to_llm_tool(&self) -> LLMTool {
         Tool::to_llm_tool(&*self.tool)
     }
@@ -490,6 +567,34 @@ where
         })?;
         let tool_input = ToolInput::new(args);
         let result = (*self.tool).execute(tool_input, ctx).await;
+        if !result.success {
+            return Err(AgentError::ToolExecutionFailed {
+                tool_name: self.name().to_string(),
+                message: result.error.unwrap_or_default(),
+            });
+        }
+        serde_json::to_value(result.output).map_err(|e| {
+            AgentError::ExecutionFailed(format!(
+                "Tool {} output serialize error: {}",
+                self.name(),
+                e
+            ))
+        })
+    }
+
+    async fn execute_dynamic_with_context(
+        &self,
+        input: serde_json::Value,
+        ctx: &AgentContext,
+        tool_ctx: &ToolContext,
+    ) -> AgentResult<serde_json::Value> {
+        let args: Args = serde_json::from_value(input).map_err(|e| {
+            AgentError::InvalidInput(format!("Tool {} args mapping error: {}", self.name(), e))
+        })?;
+        let tool_input = ToolInput::new(args).with_context(tool_ctx.clone());
+        let result = (*self.tool)
+            .execute_with_context(tool_input, ctx, tool_ctx)
+            .await;
         if !result.success {
             return Err(AgentError::ToolExecutionFailed {
                 tool_name: self.name().to_string(),
@@ -563,11 +668,52 @@ pub trait ToolRegistry: Send + Sync {
             .get(name)
             .ok_or_else(|| AgentError::ToolNotFound(name.to_string()))?;
 
+        let tool_ctx = input.context.clone();
         let json_input = serde_json::to_value(&input.arguments).map_err(|e| {
             AgentError::InvalidInput(format!("Failed to serialize args for tool {}: {}", name, e))
         })?;
 
-        let json_output = tool.execute_dynamic(json_input, ctx).await?;
+        let json_output = match tool_ctx.as_ref() {
+            Some(governance) => {
+                tool.execute_dynamic_with_context(json_input, ctx, governance)
+                    .await?
+            }
+            None => tool.execute_dynamic(json_input, ctx).await?,
+        };
+
+        let output: Out = serde_json::from_value(json_output).map_err(|e| {
+            AgentError::ExecutionFailed(format!(
+                "Failed to deserialize output from tool {}: {}",
+                name, e
+            ))
+        })?;
+
+        Ok(ToolResult::success(output))
+    }
+
+    /// Execute a tool with an explicit governance context.
+    async fn execute_with_context<Args, Out>(
+        &self,
+        name: &str,
+        input: ToolInput<Args>,
+        ctx: &AgentContext,
+        tool_ctx: &ToolContext,
+    ) -> AgentResult<ToolResult<Out>>
+    where
+        Args: serde::Serialize + Send + Sync + 'static,
+        Out: serde::de::DeserializeOwned + Send + Sync + 'static,
+    {
+        let tool = self
+            .get(name)
+            .ok_or_else(|| AgentError::ToolNotFound(name.to_string()))?;
+
+        let json_input = serde_json::to_value(&input.arguments).map_err(|e| {
+            AgentError::InvalidInput(format!("Failed to serialize args for tool {}: {}", name, e))
+        })?;
+
+        let json_output = tool
+            .execute_dynamic_with_context(json_input, ctx, tool_ctx)
+            .await?;
 
         let output: Out = serde_json::from_value(json_output).map_err(|e| {
             AgentError::ExecutionFailed(format!(

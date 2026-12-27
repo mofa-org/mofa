@@ -267,12 +267,133 @@ pub struct FfiToolResult {
     pub error: Option<String>,
 }
 
+/// Governance context carried across the FFI boundary for a tool call.
+#[derive(Debug, Clone, Default)]
+pub struct FfiToolContext {
+    pub tenant_id: Option<String>,
+    pub user_id: Option<String>,
+    pub session_id: Option<String>,
+    pub task_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub permissions: Vec<String>,
+    pub approval_status: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub metadata_json: Option<String>,
+}
+
+impl FfiToolContext {
+    /// Convert into the kernel governance context.
+    fn into_tool_context(self) -> Result<mofa_kernel::agent::components::ToolContext, MoFaError> {
+        use mofa_kernel::agent::components::{ToolApprovalStatus, ToolContext};
+
+        let mut ctx = ToolContext::new();
+        ctx.tenant_id = self.tenant_id;
+        ctx.user_id = self.user_id;
+        ctx.session_id = self.session_id;
+        ctx.task_id = self.task_id;
+        ctx.agent_id = self.agent_id;
+        ctx.run_id = self.run_id;
+        ctx.node_id = self.node_id;
+        ctx.tool_call_id = self.tool_call_id;
+        ctx.permissions = self.permissions;
+        ctx.idempotency_key = self.idempotency_key;
+        ctx.approval_status = match self
+            .approval_status
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("") | Some("not_required") | Some("none") => {
+                ToolApprovalStatus::NotRequired
+            }
+            Some("pending") => ToolApprovalStatus::Pending,
+            Some("approved") => ToolApprovalStatus::Approved,
+            Some("rejected") => ToolApprovalStatus::Rejected,
+            Some(other) => {
+                return Err(MoFaError::InvalidArgument(format!(
+                    "unsupported approval_status '{other}'"
+                )));
+            }
+        };
+        if let Some(timeout_ms) = self.timeout_ms {
+            let millis = i64::try_from(timeout_ms).unwrap_or(i64::MAX);
+            ctx.deadline =
+                chrono::Utc::now().checked_add_signed(chrono::Duration::milliseconds(millis));
+        }
+        if let Some(metadata_json) = self.metadata_json.as_deref() {
+            let value: serde_json::Value = serde_json::from_str(metadata_json)
+                .map_err(|e| MoFaError::InvalidArgument(format!("Invalid metadata JSON: {e}")))?;
+            let map: std::collections::HashMap<String, serde_json::Value> =
+                serde_json::from_value(value).map_err(|e| {
+                    MoFaError::InvalidArgument(format!("metadata_json must be a JSON object: {e}"))
+                })?;
+            ctx.metadata = map;
+        }
+        Ok(ctx)
+    }
+}
+
+impl From<&mofa_kernel::agent::components::ToolContext> for FfiToolContext {
+    fn from(ctx: &mofa_kernel::agent::components::ToolContext) -> Self {
+        use mofa_kernel::agent::components::ToolApprovalStatus;
+
+        let approval_status = match ctx.approval_status {
+            ToolApprovalStatus::NotRequired => "not_required",
+            ToolApprovalStatus::Pending => "pending",
+            ToolApprovalStatus::Approved => "approved",
+            ToolApprovalStatus::Rejected => "rejected",
+            _ => "not_required",
+        };
+        let timeout_ms = ctx
+            .remaining_time()
+            .map(|remaining| u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX));
+        let metadata_json = if ctx.metadata.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&ctx.metadata).ok()
+        };
+        Self {
+            tenant_id: ctx.tenant_id.clone(),
+            user_id: ctx.user_id.clone(),
+            session_id: ctx.session_id.clone(),
+            task_id: ctx.task_id.clone(),
+            agent_id: ctx.agent_id.clone(),
+            run_id: ctx.run_id.clone(),
+            node_id: ctx.node_id.clone(),
+            tool_call_id: ctx.tool_call_id.clone(),
+            permissions: ctx.permissions.clone(),
+            approval_status: Some(approval_status.to_string()),
+            idempotency_key: ctx.idempotency_key.clone(),
+            timeout_ms,
+            metadata_json,
+        }
+    }
+}
+
 /// Callback interface for foreign-language tool implementations
 pub trait FfiToolCallback: Send + Sync {
     fn name(&self) -> String;
     fn description(&self) -> String;
     fn parameters_schema_json(&self) -> String;
     fn execute(&self, arguments_json: String) -> FfiToolResult;
+}
+
+/// Callback interface for foreign-language tools that consume the governance
+/// context propagated through [`ToolRegistry::execute_tool_with_context`].
+pub trait FfiContextToolCallback: Send + Sync {
+    fn name(&self) -> String;
+    fn description(&self) -> String;
+    fn parameters_schema_json(&self) -> String;
+    fn execute_with_context(
+        &self,
+        arguments_json: String,
+        context: FfiToolContext,
+    ) -> FfiToolResult;
 }
 
 // =============================================================================
@@ -996,18 +1117,85 @@ impl mofa_kernel::agent::components::tool::Tool for CallbackToolAdapter {
     ) -> mofa_kernel::agent::components::tool::ToolResult {
         let arguments_json = input.arguments.to_string();
         let result = self.callback.execute(arguments_json);
+        ffi_tool_result_to_tool_result(result)
+    }
+}
 
-        if result.success {
-            let output = serde_json::from_str(&result.output_json)
-                .unwrap_or(serde_json::Value::String(result.output_json));
-            mofa_kernel::agent::components::tool::ToolResult::success(output)
-        } else {
-            mofa_kernel::agent::components::tool::ToolResult::failure(
-                result
-                    .error
-                    .unwrap_or_else(|| "Unknown tool error".to_string()),
-            )
+/// Adapter that wraps a context-aware foreign callback into the kernel Tool trait.
+struct ContextCallbackToolAdapter {
+    callback: Box<dyn FfiContextToolCallback>,
+    cached_name: String,
+    cached_description: String,
+}
+
+impl ContextCallbackToolAdapter {
+    fn new(callback: Box<dyn FfiContextToolCallback>) -> Self {
+        let cached_name = callback.name();
+        let cached_description = callback.description();
+        Self {
+            callback,
+            cached_name,
+            cached_description,
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl mofa_kernel::agent::components::tool::Tool for ContextCallbackToolAdapter {
+    fn name(&self) -> &str {
+        &self.cached_name
+    }
+
+    fn description(&self) -> &str {
+        &self.cached_description
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        let json_str = self.callback.parameters_schema_json();
+        serde_json::from_str(&json_str).unwrap_or(serde_json::Value::Object(Default::default()))
+    }
+
+    async fn execute(
+        &self,
+        input: mofa_kernel::agent::components::tool::ToolInput,
+        _ctx: &mofa_kernel::agent::context::AgentContext,
+    ) -> mofa_kernel::agent::components::tool::ToolResult {
+        let context = FfiToolContext {
+            approval_status: Some("not_required".to_string()),
+            ..FfiToolContext::default()
+        };
+        let result = self
+            .callback
+            .execute_with_context(input.arguments.to_string(), context);
+        ffi_tool_result_to_tool_result(result)
+    }
+
+    async fn execute_with_context(
+        &self,
+        input: mofa_kernel::agent::components::tool::ToolInput,
+        _ctx: &mofa_kernel::agent::context::AgentContext,
+        tool_ctx: &mofa_kernel::agent::components::ToolContext,
+    ) -> mofa_kernel::agent::components::tool::ToolResult {
+        let result = self
+            .callback
+            .execute_with_context(input.arguments.to_string(), FfiToolContext::from(tool_ctx));
+        ffi_tool_result_to_tool_result(result)
+    }
+}
+
+fn ffi_tool_result_to_tool_result(
+    result: FfiToolResult,
+) -> mofa_kernel::agent::components::tool::ToolResult {
+    if result.success {
+        let output = serde_json::from_str(&result.output_json)
+            .unwrap_or(serde_json::Value::String(result.output_json));
+        mofa_kernel::agent::components::tool::ToolResult::success(output)
+    } else {
+        mofa_kernel::agent::components::tool::ToolResult::failure(
+            result
+                .error
+                .unwrap_or_else(|| "Unknown tool error".to_string()),
+        )
     }
 }
 
@@ -1036,6 +1224,21 @@ impl ToolRegistry {
     pub fn register_tool(&self, tool: Box<dyn FfiToolCallback>) -> Result<(), MoFaError> {
         use mofa_kernel::agent::components::tool::{ToolExt, ToolRegistry as _};
         let adapter = CallbackToolAdapter::new(tool);
+        let tool_arc = adapter.into_dynamic();
+        self.inner
+            .lock()
+            .unwrap()
+            .register(tool_arc)
+            .map_err(|e: mofa_kernel::agent::error::AgentError| MoFaError::ToolError(e.to_string()))
+    }
+
+    /// Register a context-aware foreign-language tool via callback.
+    pub fn register_tool_with_context(
+        &self,
+        tool: Box<dyn FfiContextToolCallback>,
+    ) -> Result<(), MoFaError> {
+        use mofa_kernel::agent::components::tool::{ToolExt, ToolRegistry as _};
+        let adapter = ContextCallbackToolAdapter::new(tool);
         let tool_arc = adapter.into_dynamic();
         self.inner
             .lock()
@@ -1124,6 +1327,299 @@ impl ToolRegistry {
             }),
         }
     }
+
+    /// Execute a tool by name with JSON arguments under a governance context.
+    ///
+    /// Context-aware callbacks registered with [`Self::register_tool_with_context`]
+    /// receive the full converted [`FfiToolContext`]. Legacy `FfiToolCallback`
+    /// implementations retain their arguments-only `execute` signature and see
+    /// the default context.
+    pub fn execute_tool_with_context(
+        &self,
+        name: String,
+        arguments_json: String,
+        context: FfiToolContext,
+    ) -> Result<FfiToolResult, MoFaError> {
+        use mofa_kernel::agent::components::tool::ToolRegistry as _;
+
+        let tool_ctx = context.into_tool_context()?;
+        let registry = self.inner.lock().unwrap();
+        let tool = registry
+            .get(&name)
+            .ok_or_else(|| MoFaError::ToolError(format!("Tool not found: {}", name)))?;
+
+        let arguments: serde_json::Value = serde_json::from_str(&arguments_json)
+            .map_err(|e| MoFaError::InvalidArgument(format!("Invalid JSON arguments: {}", e)))?;
+
+        let runtime =
+            tokio::runtime::Runtime::new().map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        let ctx = mofa_kernel::agent::context::AgentContext::new("ffi-execution");
+        let result =
+            runtime.block_on(tool.execute_dynamic_with_context(arguments, &ctx, &tool_ctx));
+
+        match result {
+            Ok(output) => Ok(FfiToolResult {
+                success: true,
+                output_json: output.to_string(),
+                error: None,
+            }),
+            Err(e) => Ok(FfiToolResult {
+                success: false,
+                output_json: "{}".to_string(),
+                error: Some(e.to_string()),
+            }),
+        }
+    }
+}
+
+// =============================================================================
+// Workflow Runtime Service
+// =============================================================================
+
+/// Durable workflow runtime exposed over UniFFI.
+///
+/// JSON-valued methods accept and return serialized JSON so generated bindings
+/// do not depend on the Rust definition schema types.
+pub struct WorkflowRuntimeService {
+    runtime: mofa_foundation::workflow::WorkflowRuntime,
+    tenant_id: uuid::Uuid,
+    tokio_runtime: Arc<Runtime>,
+}
+
+impl WorkflowRuntimeService {
+    /// Connect to PostgreSQL and bind the service to one tenant.
+    pub fn new_postgres(
+        database_url: String,
+        schema: Option<String>,
+        tenant_id: String,
+    ) -> Result<Self, MoFaError> {
+        use mofa_foundation::workflow::{PostgresWorkflowRuntimeStore, WorkflowRuntime};
+
+        let tenant_id = uuid::Uuid::parse_str(tenant_id.trim())
+            .map_err(|e| MoFaError::InvalidArgument(format!("Invalid tenant_id: {e}")))?;
+        let tokio_runtime = Runtime::new().map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        let store = tokio_runtime
+            .block_on(async {
+                match schema
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    Some(schema) => {
+                        PostgresWorkflowRuntimeStore::connect_with_schema(&database_url, schema)
+                            .await
+                    }
+                    None => PostgresWorkflowRuntimeStore::connect(&database_url).await,
+                }
+            })
+            .map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        tokio_runtime
+            .block_on(store.run_migrations())
+            .map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        let runtime = WorkflowRuntime::new(Arc::new(store));
+        Ok(Self {
+            runtime,
+            tenant_id,
+            tokio_runtime: Arc::new(tokio_runtime),
+        })
+    }
+
+    /// Save (create or replace) a workflow definition and activate its version.
+    pub fn save_definition(&self, definition_json: String) -> Result<String, MoFaError> {
+        let definition =
+            mofa_foundation::workflow::parse_definition_document(&definition_json, Some("json"))
+                .map_err(|e| MoFaError::InvalidArgument(e.to_string()))?;
+        let record = self
+            .tokio_runtime
+            .block_on(self.runtime.save_definition(self.tenant_id, &definition))
+            .map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        to_json(&record)
+    }
+
+    /// List latest definitions for the tenant as a JSON array.
+    pub fn list_definitions(&self) -> Result<String, MoFaError> {
+        let records = self
+            .tokio_runtime
+            .block_on(self.runtime.list_definitions(self.tenant_id))
+            .map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        to_json(&records)
+    }
+
+    /// Get the active definition for a workflow (or a specific version).
+    pub fn get_definition(
+        &self,
+        workflow_id: String,
+        version: Option<String>,
+    ) -> Result<String, MoFaError> {
+        let record = self
+            .tokio_runtime
+            .block_on(
+                self.runtime
+                    .get_definition(self.tenant_id, &workflow_id, version.as_deref()),
+            )
+            .map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        to_json(&record)
+    }
+
+    /// List all versions of a workflow as a JSON array.
+    pub fn list_versions(&self, workflow_id: String) -> Result<String, MoFaError> {
+        let versions = self
+            .tokio_runtime
+            .block_on(self.runtime.list_versions(self.tenant_id, &workflow_id))
+            .map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        to_json(&versions)
+    }
+
+    /// Activate a stored version for future runs.
+    pub fn activate_version(
+        &self,
+        workflow_id: String,
+        version: String,
+    ) -> Result<String, MoFaError> {
+        let summary = self
+            .tokio_runtime
+            .block_on(
+                self.runtime
+                    .activate_version(self.tenant_id, &workflow_id, &version),
+            )
+            .map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        to_json(&summary)
+    }
+
+    /// Start a run and return `{ run, replayed }` JSON.
+    pub fn start_run(
+        &self,
+        workflow_id: String,
+        input_json: String,
+        version: Option<String>,
+        idempotency_key: Option<String>,
+        wait: bool,
+    ) -> Result<String, MoFaError> {
+        use mofa_foundation::workflow::StartRunOptions;
+        let input = parse_json(&input_json, "input_json")?;
+        let result = self
+            .tokio_runtime
+            .block_on(self.runtime.start_run(StartRunOptions {
+                tenant_id: self.tenant_id,
+                workflow_id,
+                version,
+                input,
+                idempotency_key,
+                created_by: None,
+                wait,
+            }))
+            .map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        serde_json::to_string(&serde_json::json!({
+            "run": result.run,
+            "replayed": result.replayed,
+        }))
+        .map_err(|e| MoFaError::RuntimeError(e.to_string()))
+    }
+
+    /// Fetch a run by ID as JSON.
+    pub fn get_run(&self, run_id: String) -> Result<String, MoFaError> {
+        let run_id = parse_uuid(&run_id, "run_id")?;
+        let run = self
+            .tokio_runtime
+            .block_on(self.runtime.get_run(self.tenant_id, run_id))
+            .map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        to_json(&run)
+    }
+
+    /// Cancel a run and return the updated run JSON.
+    pub fn cancel_run(&self, run_id: String) -> Result<String, MoFaError> {
+        let run_id = parse_uuid(&run_id, "run_id")?;
+        let run = self
+            .tokio_runtime
+            .block_on(self.runtime.cancel_run(self.tenant_id, run_id))
+            .map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        to_json(&run)
+    }
+
+    /// Resume a paused run with external input JSON.
+    pub fn resume_run(
+        &self,
+        run_id: String,
+        node_id: Option<String>,
+        input_json: String,
+    ) -> Result<String, MoFaError> {
+        use mofa_foundation::workflow::ResumeRunOptions;
+        let run_id = parse_uuid(&run_id, "run_id")?;
+        let input = parse_json(&input_json, "input_json")?;
+        let run = self
+            .tokio_runtime
+            .block_on(self.runtime.resume_run(ResumeRunOptions {
+                tenant_id: self.tenant_id,
+                run_id,
+                node_id,
+                input,
+            }))
+            .map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        to_json(&run)
+    }
+
+    /// Replay a terminal run and return `{ source_run_id, run, replayed }` JSON.
+    pub fn replay_run(
+        &self,
+        run_id: String,
+        version: Option<String>,
+        idempotency_key: Option<String>,
+        wait: bool,
+    ) -> Result<String, MoFaError> {
+        use mofa_foundation::workflow::ReplayRunOptions;
+        let run_id = parse_uuid(&run_id, "run_id")?;
+        let result = self
+            .tokio_runtime
+            .block_on(self.runtime.replay_run(ReplayRunOptions {
+                tenant_id: self.tenant_id,
+                run_id,
+                version,
+                idempotency_key,
+                created_by: None,
+                wait,
+            }))
+            .map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        serde_json::to_string(&serde_json::json!({
+            "source_run_id": result.source_run_id,
+            "run": result.run,
+            "replayed": result.replayed,
+        }))
+        .map_err(|e| MoFaError::RuntimeError(e.to_string()))
+    }
+
+    /// List events for a run after a sequence cursor as a JSON array.
+    pub fn list_events(
+        &self,
+        run_id: String,
+        after_seq: i64,
+        limit: i32,
+    ) -> Result<String, MoFaError> {
+        let run_id = parse_uuid(&run_id, "run_id")?;
+        let events = self
+            .tokio_runtime
+            .block_on(self.runtime.list_events(
+                self.tenant_id,
+                run_id,
+                after_seq,
+                i64::from(limit).clamp(1, 1000),
+            ))
+            .map_err(|e| MoFaError::RuntimeError(e.to_string()))?;
+        to_json(&events)
+    }
+}
+
+fn parse_json(input: &str, field: &str) -> Result<serde_json::Value, MoFaError> {
+    serde_json::from_str(input)
+        .map_err(|e| MoFaError::InvalidArgument(format!("Invalid JSON for {field}: {e}")))
+}
+
+fn parse_uuid(input: &str, field: &str) -> Result<uuid::Uuid, MoFaError> {
+    uuid::Uuid::parse_str(input.trim())
+        .map_err(|e| MoFaError::InvalidArgument(format!("Invalid UUID for {field}: {e}")))
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> Result<String, MoFaError> {
+    serde_json::to_string(value).map_err(|e| MoFaError::RuntimeError(e.to_string()))
 }
 
 #[cfg(test)]
@@ -1159,6 +1655,356 @@ mod tests {
         assert!(msg.contains("get_last_output is not yet supported"));
     }
 
+    struct EchoCallback;
+
+    impl FfiToolCallback for EchoCallback {
+        fn name(&self) -> String {
+            "ffi_echo".to_string()
+        }
+
+        fn description(&self) -> String {
+            "Echo the arguments".to_string()
+        }
+
+        fn parameters_schema_json(&self) -> String {
+            r#"{"type":"object"}"#.to_string()
+        }
+
+        fn execute(&self, arguments_json: String) -> FfiToolResult {
+            FfiToolResult {
+                success: true,
+                output_json: arguments_json,
+                error: None,
+            }
+        }
+    }
+
+    fn sample_tool_context() -> FfiToolContext {
+        FfiToolContext {
+            tenant_id: Some("tenant-1".to_string()),
+            user_id: Some("user-1".to_string()),
+            session_id: Some("session-1".to_string()),
+            task_id: Some("task-1".to_string()),
+            agent_id: Some("agent-1".to_string()),
+            run_id: Some("run-1".to_string()),
+            node_id: Some("node-1".to_string()),
+            tool_call_id: Some("call-1".to_string()),
+            permissions: vec!["data:read".to_string(), "data:*".to_string()],
+            approval_status: Some("approved".to_string()),
+            idempotency_key: Some("idem-1".to_string()),
+            timeout_ms: Some(30_000),
+            metadata_json: Some(r#"{"trace":"abc","attempt":2}"#.to_string()),
+        }
+    }
+
+    #[test]
+    fn ffi_tool_context_converts_governance_fields() {
+        use mofa_kernel::agent::components::ToolApprovalStatus;
+
+        let before = chrono::Utc::now();
+        let ctx = sample_tool_context()
+            .into_tool_context()
+            .expect("valid context");
+        assert_eq!(ctx.tenant_id.as_deref(), Some("tenant-1"));
+        assert_eq!(ctx.tool_call_id.as_deref(), Some("call-1"));
+        assert!(ctx.has_permission("data:write"));
+        assert!(ctx.has_permission("data:read"));
+        assert_eq!(ctx.approval_status, ToolApprovalStatus::Approved);
+        assert_eq!(ctx.idempotency_key.as_deref(), Some("idem-1"));
+        assert_eq!(ctx.metadata_str("trace"), Some("abc"));
+        assert_eq!(ctx.metadata.get("attempt"), Some(&serde_json::json!(2)));
+        let deadline = ctx.deadline.expect("deadline derived from timeout_ms");
+        assert!(deadline > before + chrono::Duration::milliseconds(29_000));
+        assert!(deadline <= chrono::Utc::now() + chrono::Duration::milliseconds(30_500));
+    }
+
+    #[test]
+    fn ffi_tool_context_rejects_invalid_approval_and_metadata() {
+        let mut bad_status = sample_tool_context();
+        bad_status.approval_status = Some("maybe".to_string());
+        let err = bad_status.into_tool_context().unwrap_err();
+        assert!(err.to_string().contains("unsupported approval_status"));
+
+        let mut bad_metadata = sample_tool_context();
+        bad_metadata.metadata_json = Some("not-json".to_string());
+        let err = bad_metadata.into_tool_context().unwrap_err();
+        assert!(err.to_string().contains("metadata"));
+
+        let mut bad_array = sample_tool_context();
+        bad_array.metadata_json = Some("[1,2]".to_string());
+        let err = bad_array.into_tool_context().unwrap_err();
+        assert!(err.to_string().contains("metadata"));
+    }
+
+    #[test]
+    fn execute_tool_with_context_propagates_valid_context() {
+        let registry = ToolRegistry::new();
+        registry
+            .register_tool(Box::new(EchoCallback))
+            .expect("register callback");
+        let result = registry
+            .execute_tool_with_context(
+                "ffi_echo".to_string(),
+                r#"{"order_id":7}"#.to_string(),
+                sample_tool_context(),
+            )
+            .expect("tool call should succeed");
+        assert!(result.success);
+        let output: serde_json::Value = serde_json::from_str(&result.output_json).unwrap();
+        assert_eq!(output["order_id"], 7);
+        assert!(result.error.is_none());
+
+        let err = registry
+            .execute_tool_with_context(
+                "ffi_echo".to_string(),
+                "{}".to_string(),
+                FfiToolContext {
+                    approval_status: Some("invalid".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("invalid approval status should be rejected");
+        assert!(err.to_string().contains("unsupported approval_status"));
+    }
+
+    struct ContextEchoCallback;
+
+    impl FfiContextToolCallback for ContextEchoCallback {
+        fn name(&self) -> String {
+            "ffi_ctx_echo".to_string()
+        }
+
+        fn description(&self) -> String {
+            "Echo arguments and governance context".to_string()
+        }
+
+        fn parameters_schema_json(&self) -> String {
+            r#"{"type":"object"}"#.to_string()
+        }
+
+        fn execute_with_context(
+            &self,
+            arguments_json: String,
+            context: FfiToolContext,
+        ) -> FfiToolResult {
+            let arguments: serde_json::Value =
+                serde_json::from_str(&arguments_json).unwrap_or(serde_json::Value::Null);
+            let output = serde_json::json!({
+                "arguments": arguments,
+                "tenant_id": context.tenant_id,
+                "user_id": context.user_id,
+                "session_id": context.session_id,
+                "tool_call_id": context.tool_call_id,
+                "permissions": context.permissions,
+                "approval_status": context.approval_status,
+                "idempotency_key": context.idempotency_key,
+                "timeout_ms": context.timeout_ms,
+                "metadata_json": context.metadata_json,
+            });
+            FfiToolResult {
+                success: true,
+                output_json: output.to_string(),
+                error: None,
+            }
+        }
+    }
+
+    #[test]
+    fn context_callback_receives_governance_context() {
+        use mofa_kernel::agent::components::ToolContext;
+
+        let registry = ToolRegistry::new();
+        registry
+            .register_tool_with_context(Box::new(ContextEchoCallback))
+            .expect("register context callback");
+        assert!(registry.has_tool("ffi_ctx_echo".to_string()));
+
+        let kernel_ctx: ToolContext = sample_tool_context()
+            .into_tool_context()
+            .expect("valid context");
+        let converted = FfiToolContext::from(&kernel_ctx);
+        assert_eq!(converted.tenant_id.as_deref(), Some("tenant-1"));
+        assert_eq!(converted.approval_status.as_deref(), Some("approved"));
+        assert_eq!(converted.permissions, vec!["data:read", "data:*"]);
+        assert_eq!(converted.idempotency_key.as_deref(), Some("idem-1"));
+        assert!(
+            converted
+                .timeout_ms
+                .is_some_and(|timeout| timeout > 0 && timeout <= 30_000)
+        );
+        let metadata: serde_json::Value =
+            serde_json::from_str(converted.metadata_json.as_deref().unwrap()).unwrap();
+        assert_eq!(metadata["trace"], "abc");
+
+        let result = registry
+            .execute_tool_with_context(
+                "ffi_ctx_echo".to_string(),
+                r#"{"order_id":9}"#.to_string(),
+                sample_tool_context(),
+            )
+            .expect("context callback call should succeed");
+        assert!(result.success);
+        let output: serde_json::Value = serde_json::from_str(&result.output_json).unwrap();
+        assert_eq!(output["arguments"]["order_id"], 9);
+        assert_eq!(output["tenant_id"], "tenant-1");
+        assert_eq!(output["user_id"], "user-1");
+        assert_eq!(output["session_id"], "session-1");
+        assert_eq!(output["tool_call_id"], "call-1");
+        assert_eq!(
+            output["permissions"],
+            serde_json::json!(["data:read", "data:*"])
+        );
+        assert_eq!(output["approval_status"], "approved");
+        assert_eq!(output["idempotency_key"], "idem-1");
+        let metadata: serde_json::Value =
+            serde_json::from_str(output["metadata_json"].as_str().unwrap()).unwrap();
+        assert_eq!(metadata["attempt"], 2);
+
+        let default_result = registry
+            .execute_tool("ffi_ctx_echo".to_string(), r#"{"plain":true}"#.to_string())
+            .expect("legacy execute should reach context callback with defaults");
+        let default_output: serde_json::Value =
+            serde_json::from_str(&default_result.output_json).unwrap();
+        assert_eq!(default_output["arguments"]["plain"], true);
+        assert!(default_output["tenant_id"].is_null());
+        assert_eq!(default_output["approval_status"], "not_required");
+        assert_eq!(default_output["permissions"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn workflow_runtime_service_postgres_round_trip() {
+        let Ok(url) = std::env::var("MOFA_TEST_DATABASE_URL") else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        let schema = format!("mofa_ffi_wf_test_{}", uuid::Uuid::now_v7().simple());
+        let tenant = uuid::Uuid::now_v7();
+        let service = WorkflowRuntimeService::new_postgres(
+            url.clone(),
+            Some(schema.clone()),
+            tenant.to_string(),
+        )
+        .expect("service should connect and migrate");
+
+        let definition = |version: &str| {
+            serde_json::json!({
+                "metadata": {
+                    "id": "ffi-flow",
+                    "name": "FFI Flow",
+                    "version": version
+                },
+                "nodes": [
+                    { "type": "start", "id": "start" },
+                    { "type": "end", "id": "end" }
+                ],
+                "edges": [
+                    { "from": "start", "to": "end" }
+                ]
+            })
+            .to_string()
+        };
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&service.save_definition(definition("1")).unwrap()).unwrap();
+        assert_eq!(saved["workflow_id"], "ffi-flow");
+        assert_eq!(saved["version"], "1");
+        let saved_v2: serde_json::Value =
+            serde_json::from_str(&service.save_definition(definition("2")).unwrap()).unwrap();
+        assert_eq!(saved_v2["version"], "2");
+
+        let versions: serde_json::Value =
+            serde_json::from_str(&service.list_versions("ffi-flow".to_string()).unwrap()).unwrap();
+        let versions = versions.as_array().unwrap();
+        assert_eq!(versions.len(), 2, "{versions:?}");
+        assert!(
+            versions
+                .iter()
+                .any(|v| v["version"] == "2" && v["active"] == true)
+        );
+
+        let activated: serde_json::Value = serde_json::from_str(
+            &service
+                .activate_version("ffi-flow".to_string(), "1".to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(activated["version"], "1");
+        assert_eq!(activated["active"], true);
+
+        let active: serde_json::Value = serde_json::from_str(
+            &service
+                .get_definition("ffi-flow".to_string(), None)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(active["version"], "1");
+
+        let run_result: serde_json::Value = serde_json::from_str(
+            &service
+                .start_run(
+                    "ffi-flow".to_string(),
+                    r#"{"amount":10}"#.to_string(),
+                    None,
+                    Some("ffi-run-1".to_string()),
+                    true,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(run_result["replayed"], false);
+        assert_eq!(run_result["run"]["status"], "completed");
+        assert_eq!(run_result["run"]["workflow_version"], "1");
+        let run_id = run_result["run"]["id"].as_str().unwrap().to_string();
+
+        let fetched: serde_json::Value =
+            serde_json::from_str(&service.get_run(run_id.clone()).unwrap()).unwrap();
+        assert_eq!(fetched["id"], run_id);
+
+        let replay: serde_json::Value = serde_json::from_str(
+            &service
+                .replay_run(
+                    run_id.clone(),
+                    Some("2".to_string()),
+                    Some("ffi-replay-1".to_string()),
+                    true,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(replay["source_run_id"], run_id);
+        assert_eq!(replay["replayed"], false);
+        assert_eq!(replay["run"]["workflow_version"], "2");
+        assert_ne!(replay["run"]["id"], run_id);
+
+        let events: serde_json::Value =
+            serde_json::from_str(&service.list_events(run_id.clone(), 0, 200).unwrap()).unwrap();
+        assert!(
+            events
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["event_type"] == "run_replayed"),
+            "{events}"
+        );
+
+        drop(service);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let admin = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .expect("connect cleanup pool");
+            sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                .execute(&admin)
+                .await
+                .expect("drop test schema");
+            admin.close().await;
+        });
+    }
+
     #[test]
     fn udl_contract_includes_required_ffi_surface() {
         // Contract guard: CI should fail when critical UDL entries drift from
@@ -1170,6 +2016,13 @@ mod tests {
             "[Throws=MoFaError, Name=from_config_file]",
             "[Throws=MoFaError, Name=from_config]",
             "LLMAgentBuilder set_openai_provider(",
+            "dictionary FfiToolContext",
+            "callback interface FfiContextToolCallback",
+            "register_tool_with_context(",
+            "execute_tool_with_context(",
+            "interface WorkflowRuntimeService",
+            "[Throws=MoFaError, Name=new_postgres]",
+            "string replay_run(",
         ] {
             assert!(
                 udl.contains(required),

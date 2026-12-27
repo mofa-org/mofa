@@ -40,12 +40,29 @@ use crate::streaming::ws::ws_chat_completions;
 /// ```
 pub struct GatewayServer {
     config: GatewayConfig,
+    #[cfg(feature = "enterprise")]
+    enterprise: Option<Arc<mofa_foundation::enterprise::EnterpriseServices>>,
 }
 
 impl GatewayServer {
     /// Create a new server with the given configuration.
     pub fn new(config: GatewayConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            #[cfg(feature = "enterprise")]
+            enterprise: None,
+        }
+    }
+
+    /// Attach enterprise billing services so `/v1/chat/completions` accepts
+    /// enterprise API keys and meters every call against credits.
+    #[cfg(feature = "enterprise")]
+    pub fn with_enterprise(
+        mut self,
+        services: Arc<mofa_foundation::enterprise::EnterpriseServices>,
+    ) -> Self {
+        self.enterprise = Some(services);
+        self
     }
 
     /// Build the axum [`Router`] without binding.
@@ -60,6 +77,8 @@ impl GatewayServer {
             ))),
             available_models: self.config.available_models.clone(),
             api_key: self.config.api_key.clone(),
+            #[cfg(feature = "enterprise")]
+            enterprise: self.enterprise.clone(),
         };
 
         Router::new()

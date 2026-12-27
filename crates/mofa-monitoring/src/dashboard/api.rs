@@ -345,6 +345,10 @@ pub struct ApiState {
     pub collector: Arc<MetricsCollector>,
     /// Optional session recorder for debug sessions
     pub session_recorder: Option<Arc<dyn SessionRecorder>>,
+    /// Optional enterprise billing services; when present the cost summary
+    /// is sourced from the enterprise usage ledger.
+    #[cfg(feature = "enterprise")]
+    pub enterprise: Option<Arc<mofa_foundation::enterprise::EnterpriseServices>>,
 }
 
 /// Create API router
@@ -355,6 +359,8 @@ pub fn create_api_router(
     let state = Arc::new(ApiState {
         collector,
         session_recorder,
+        #[cfg(feature = "enterprise")]
+        enterprise: None,
     });
 
     Router::new()
@@ -386,6 +392,179 @@ pub fn create_api_router(
         .route("/system", get(get_system_status))
         .route("/health", get(health_check))
         .with_state(state)
+}
+
+/// Create API router backed by enterprise billing services so that
+/// `/costs/summary` is served from the persistent usage ledger.
+#[cfg(feature = "enterprise")]
+pub fn create_api_router_with_enterprise(
+    collector: Arc<MetricsCollector>,
+    session_recorder: Option<Arc<dyn SessionRecorder>>,
+    enterprise: Arc<mofa_foundation::enterprise::EnterpriseServices>,
+) -> Router {
+    let state = Arc::new(ApiState {
+        collector,
+        session_recorder,
+        enterprise: Some(enterprise),
+    });
+
+    Router::new()
+        .route("/overview", get(get_overview))
+        .route("/metrics", get(get_metrics))
+        .route("/metrics/history", get(get_metrics_history))
+        .route("/metrics/custom", get(get_custom_metrics))
+        .route("/agents", get(get_agents))
+        .route("/agents/{id}", get(get_agent))
+        .route("/workflows", get(get_workflows))
+        .route("/workflows/{id}", get(get_workflow))
+        .route("/plugins", get(get_plugins))
+        .route("/plugins/{id}", get(get_plugin))
+        .route("/debug/sessions", get(get_debug_sessions))
+        .route("/debug/sessions/{id}", get(get_debug_session))
+        .route("/debug/sessions/{id}/events", get(get_debug_session_events))
+        .route("/llm", get(get_llm_metrics))
+        .route("/llm/{id}", get(get_llm_plugin))
+        .route("/costs/summary", get(get_cost_summary))
+        .route("/costs/enterprise/usage", get(get_enterprise_usage))
+        .route("/costs/enterprise/quotas", get(get_enterprise_quotas))
+        .route("/costs/enterprise/billing", get(get_enterprise_billing))
+        .route("/system", get(get_system_status))
+        .route("/health", get(health_check))
+        .with_state(state)
+}
+
+/// Query parameters for enterprise dashboard views.
+#[cfg(feature = "enterprise")]
+#[derive(Debug, Default, Deserialize)]
+pub struct EnterpriseDashboardQuery {
+    /// Tenant to scope the view to.
+    pub tenant_id: Option<uuid::Uuid>,
+    /// Maximum rows to return for list-like views.
+    pub limit: Option<i64>,
+}
+
+/// Usage overview sourced from the persistent enterprise ledger.
+#[cfg(feature = "enterprise")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnterpriseUsageView {
+    /// Optional tenant scope.
+    pub tenant_id: Option<uuid::Uuid>,
+    /// Aggregate usage totals.
+    pub summary: mofa_kernel::enterprise::UsageSummary,
+    /// Usage grouped by model.
+    pub by_model: Vec<mofa_kernel::enterprise::UsageGroupRow>,
+    /// Usage grouped by UTC day.
+    pub by_day: Vec<mofa_kernel::enterprise::UsageGroupRow>,
+}
+
+/// Billing overview sourced from the persistent enterprise ledger.
+#[cfg(feature = "enterprise")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnterpriseBillingView {
+    /// Optional tenant scope.
+    pub tenant_id: Option<uuid::Uuid>,
+    /// Configured plans.
+    pub plans: Vec<mofa_kernel::enterprise::Plan>,
+    /// Tenant subscriptions (empty when unscoped).
+    pub subscriptions: Vec<mofa_kernel::enterprise::Subscription>,
+    /// Recent tenant statements (empty when unscoped).
+    pub statements: Vec<mofa_kernel::enterprise::BillingStatement>,
+}
+
+#[cfg(feature = "enterprise")]
+async fn get_enterprise_usage(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<EnterpriseDashboardQuery>,
+) -> Result<Json<ApiResponse<EnterpriseUsageView>>, ApiError> {
+    let enterprise = state
+        .enterprise
+        .as_ref()
+        .ok_or_else(|| ApiError::Internal("enterprise services are not configured".to_string()))?;
+    use mofa_kernel::enterprise::{UsageFilter, UsageGroupBy};
+    let filter = UsageFilter {
+        tenant_id: query.tenant_id,
+        ..Default::default()
+    };
+    let summary = enterprise
+        .store
+        .summarize_usage(&filter)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let by_model = enterprise
+        .store
+        .usage_by_group(&filter, UsageGroupBy::Model)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let by_day = enterprise
+        .store
+        .usage_by_group(&filter, UsageGroupBy::Day)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(ApiResponse::success(EnterpriseUsageView {
+        tenant_id: query.tenant_id,
+        summary,
+        by_model,
+        by_day,
+    })))
+}
+
+#[cfg(feature = "enterprise")]
+async fn get_enterprise_quotas(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<EnterpriseDashboardQuery>,
+) -> Result<Json<ApiResponse<mofa_foundation::enterprise::QuotaSummary>>, ApiError> {
+    let enterprise = state
+        .enterprise
+        .as_ref()
+        .ok_or_else(|| ApiError::Internal("enterprise services are not configured".to_string()))?;
+    let tenant_id = query
+        .tenant_id
+        .ok_or_else(|| ApiError::BadRequest("tenant_id is required for quota view".to_string()))?;
+    let summary = enterprise
+        .quotas
+        .summary(tenant_id, chrono::Utc::now())
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(ApiResponse::success(summary)))
+}
+
+#[cfg(feature = "enterprise")]
+async fn get_enterprise_billing(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<EnterpriseDashboardQuery>,
+) -> Result<Json<ApiResponse<EnterpriseBillingView>>, ApiError> {
+    let enterprise = state
+        .enterprise
+        .as_ref()
+        .ok_or_else(|| ApiError::Internal("enterprise services are not configured".to_string()))?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let plans = enterprise
+        .store
+        .list_plans()
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let (subscriptions, statements) = match query.tenant_id {
+        Some(tenant_id) => {
+            let subscriptions = enterprise
+                .store
+                .list_subscriptions(tenant_id)
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+            let statements = enterprise
+                .store
+                .list_statements(tenant_id, limit, 0)
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+            (subscriptions, statements)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+    Ok(Json(ApiResponse::success(EnterpriseBillingView {
+        tenant_id: query.tenant_id,
+        plans,
+        subscriptions,
+        statements,
+    })))
 }
 
 /// Get dashboard overview
@@ -721,6 +900,19 @@ pub struct CostSummaryResponse {
     pub total_prompt_tokens: u64,
     pub total_completion_tokens: u64,
     pub model_count: usize,
+    /// Total consumed credits in micro-credits when the summary is sourced
+    /// from the enterprise usage ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_microcredits: Option<i64>,
+    /// Where the summary was computed from (`metrics` or `enterprise_ledger`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_source: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CostSummaryQuery {
+    /// Restrict the enterprise ledger summary to one tenant.
+    pub tenant_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -736,7 +928,53 @@ pub struct ModelCostEntry {
 
 async fn get_cost_summary(
     State(state): State<Arc<ApiState>>,
+    Query(query): Query<CostSummaryQuery>,
 ) -> Result<Json<ApiResponse<CostSummaryResponse>>, ApiError> {
+    #[cfg(feature = "enterprise")]
+    if let Some(enterprise) = &state.enterprise {
+        use mofa_kernel::enterprise::{UsageFilter, UsageGroupBy};
+        let filter = UsageFilter {
+            tenant_id: query.tenant_id,
+            ..Default::default()
+        };
+        let summary = enterprise
+            .store
+            .summarize_usage(&filter)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        let groups = enterprise
+            .store
+            .usage_by_group(&filter, UsageGroupBy::Model)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        let mut cost_by_model = HashMap::new();
+        for row in groups {
+            let estimated_cost = row.summary.total_microcredits as f64 / 1_000_000.0;
+            cost_by_model.insert(
+                row.key.clone(),
+                ModelCostEntry {
+                    provider: "enterprise".to_string(),
+                    model: row.key,
+                    prompt_tokens: u64::try_from(row.summary.prompt_tokens).unwrap_or(0),
+                    completion_tokens: u64::try_from(row.summary.completion_tokens).unwrap_or(0),
+                    total_tokens: u64::try_from(row.summary.total_tokens).unwrap_or(0),
+                    estimated_cost_usd: estimated_cost,
+                    requests: u64::try_from(row.summary.total_calls).unwrap_or(0),
+                },
+            );
+        }
+        return Ok(Json(ApiResponse::success(CostSummaryResponse {
+            total_cost_usd: summary.total_microcredits as f64 / 1_000_000.0,
+            cost_by_model,
+            total_tokens: u64::try_from(summary.total_tokens).unwrap_or(0),
+            total_prompt_tokens: u64::try_from(summary.prompt_tokens).unwrap_or(0),
+            total_completion_tokens: u64::try_from(summary.completion_tokens).unwrap_or(0),
+            model_count: summary.total_calls as usize,
+            total_microcredits: Some(summary.total_microcredits),
+            data_source: Some("enterprise_ledger".to_string()),
+        })));
+    }
+    let _ = query;
     let snapshot = state.collector.current().await;
     let registry = InMemoryPricingRegistry::with_defaults();
 
@@ -787,6 +1025,8 @@ async fn get_cost_summary(
         total_prompt_tokens: total_prompt,
         total_completion_tokens: total_completion,
         model_count: snapshot.llm_metrics.len(),
+        total_microcredits: None,
+        data_source: Some("metrics".to_string()),
     };
 
     Ok(Json(ApiResponse::success(response)))

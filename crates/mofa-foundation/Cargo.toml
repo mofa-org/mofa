@@ -28,7 +28,7 @@ persistence-all = [
     "persistence-sqlite",
 ]
 # Enable MCP (Model Context Protocol) client support
-mcp = ["dep:rmcp"]
+mcp = ["dep:rmcp", "dep:sse-stream"]
 # Enable Qdrant vector database support
 qdrant = ["dep:qdrant-client"]
 # Enable accurate token counting with tiktoken
@@ -46,6 +46,10 @@ http-api = ["dep:axum"]
 otel-tracing = ["dep:opentelemetry", "dep:opentelemetry-semantic-conventions"]
 # Enable scheduler telemetry (Prometheus metrics)
 scheduler-telemetry = ["dep:metrics"]
+# Enable enterprise identity, pricing, credits, billing and payments (PostgreSQL)
+enterprise = ["dep:sqlx", "dep:rsa", "dep:aes-gcm", "dep:urlencoding", "workflow-runtime"]
+# Durable workflow runtime store and execution engine (PostgreSQL)
+workflow-runtime = ["dep:sqlx"]
 
 
 [dependencies]
@@ -59,6 +63,7 @@ error-stack = { workspace = true }
 tokio.workspace = true
 futures.workspace = true
 tokio-stream = { workspace = true }
+tokio-util = "0.7"
 tracing.workspace = true
 rand.workspace = true
 # YAML config parsing
@@ -97,7 +102,10 @@ rmcp = { version = "0.16", features = [
     "client",
     "transport-child-process",
     "transport-io",
+    "transport-streamable-http-client-reqwest",
 ], optional = true }
+# Test/mock support for custom StreamableHttpClient implementations
+sse-stream = { version = "0.2", optional = true }
 
 # Datetime support for persistence
 chrono.workspace = true
@@ -167,6 +175,11 @@ cron.workspace = true
 
 # Prometheus metrics (optional)
 metrics = { version = "0.22", optional = true }
+
+# Enterprise billing: RSA2 (Alipay/WeChat Pay) and AES-256-GCM (WeChat callback)
+rsa = { version = "0.9", features = ["sha2", "pem"], optional = true }
+aes-gcm = { version = "0.10", optional = true }
+urlencoding = { version = "2", optional = true }
 
 [lints]
 workspace = true

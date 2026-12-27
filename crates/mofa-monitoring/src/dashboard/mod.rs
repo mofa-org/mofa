@@ -22,6 +22,11 @@ pub use api::{
     AgentStatus, ApiError, ApiResponse, DebugSessionResponse, LLMStatus, LLMSummary, PluginStatus,
     SystemStatus,
 };
+#[cfg(feature = "enterprise")]
+pub use api::{
+    EnterpriseBillingView, EnterpriseDashboardQuery, EnterpriseUsageView,
+    create_api_router_with_enterprise,
+};
 pub use auth::{AuthInfo, AuthProvider, NoopAuthProvider, TokenAuthProvider};
 pub use metrics::{
     AgentMetrics, Gauge, Histogram, LLMMetrics, MetricType, MetricValue, MetricsCollector,

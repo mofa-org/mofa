@@ -623,6 +623,9 @@ impl ChatSession {
 /// Query filter
 #[derive(Debug, Clone, Default)]
 pub struct QueryFilter {
+    /// 租户 ID
+    /// Tenant ID
+    pub tenant_id: Option<Uuid>,
     /// 用户 ID
     /// User ID
     pub user_id: Option<Uuid>,
@@ -655,6 +658,11 @@ pub struct QueryFilter {
 impl QueryFilter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn tenant(mut self, tenant_id: Uuid) -> Self {
+        self.tenant_id = Some(tenant_id);
+        self
     }
 
     pub fn user(mut self, user_id: Uuid) -> Self {

@@ -117,6 +117,18 @@ pub enum AgentError {
     #[error("Invalid state transition: from {from:?} to {to:?}")]
     InvalidStateTransition { from: String, to: String },
 
+    /// A required permission is missing for the requested operation.
+    #[error("Permission denied: {0}")]
+    PermissionDenied(String),
+
+    /// A tool call requires human approval before it may execute.
+    #[error("Approval required: {0}")]
+    ApprovalRequired(String),
+
+    /// A human approval request was rejected.
+    #[error("Approval rejected: {0}")]
+    ApprovalRejected(String),
+
     /// An operation timed out.
     #[error("Operation timed out after {duration_ms}ms")]
     Timeout { duration_ms: u64 },

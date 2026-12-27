@@ -34,6 +34,38 @@ use crate::llm::{
 };
 use crate::prompt;
 use futures::{Stream, StreamExt};
+use mofa_kernel::agent::components::governance::ToolContext;
+/// Estimate the monetary cost of an LLM call using the built-in pricing
+/// registry. Unknown models fall back to 0.0 so budget enforcement never
+/// blocks calls that have no configured price.
+fn estimate_call_cost(model: &str, prompt_tokens: u32, completion_tokens: u32) -> f64 {
+    use std::sync::LazyLock;
+    static REGISTRY: LazyLock<crate::cost::InMemoryPricingRegistry> =
+        LazyLock::new(crate::cost::InMemoryPricingRegistry::with_defaults);
+    let lower = model.to_ascii_lowercase();
+    let provider = if lower.contains("claude") {
+        "anthropic"
+    } else if lower.contains("gemini") {
+        "gemini"
+    } else if lower.contains("qwen")
+        || lower.contains("llama")
+        || lower.contains("ollama")
+        || lower.contains("local")
+    {
+        "ollama"
+    } else {
+        "openai"
+    };
+    match mofa_kernel::pricing::ProviderPricingRegistry::get_pricing(&*REGISTRY, provider, model) {
+        Some(pricing) => {
+            pricing
+                .calculate_cost_detailed(prompt_tokens, completion_tokens)
+                .total_cost
+        }
+        None => 0.0,
+    }
+}
+
 use mofa_kernel::agent::AgentMetadata;
 use mofa_kernel::agent::AgentState;
 use mofa_kernel::agent::types::error::{GlobalError, GlobalResult};
@@ -46,6 +78,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
+
+#[cfg(feature = "enterprise")]
+type BillingOption = Option<crate::enterprise::metering::EnterpriseBillingConfig>;
+#[cfg(not(feature = "enterprise"))]
+type BillingOption = ();
+
+fn make_client(provider: Arc<dyn LLMProvider>, billing: &BillingOption) -> LLMClient {
+    let client = LLMClient::new(provider);
+    #[cfg(feature = "enterprise")]
+    if let Some(billing) = billing {
+        return client.with_enterprise_billing(billing.clone());
+    }
+    let _ = billing;
+    client
+}
 
 /// Cancellation token for cooperative cancellation
 struct CancellationToken {
@@ -311,6 +358,7 @@ pub struct LLMAgent {
     active_session_id: Arc<RwLock<String>>,
     tools: Vec<Tool>,
     tool_executor: Option<Arc<dyn ToolExecutor>>,
+    tool_context: Option<ToolContext>,
     event_handler: Option<Box<dyn LLMAgentEventHandler>>,
     /// 插件列表
     /// Plugin list
@@ -344,6 +392,9 @@ pub struct LLMAgent {
     /// Whether `set_budget` has been called on `budget_enforcer`.
     /// Used to defer the async call in the sync constructor path.
     budget_registered: Arc<std::sync::atomic::AtomicBool>,
+    /// Optional enterprise billing scope applied to every LLM call.
+    #[cfg(feature = "enterprise")]
+    enterprise_billing: Option<crate::enterprise::metering::EnterpriseBillingConfig>,
 }
 
 /// LLM Agent 事件处理器
@@ -456,12 +507,32 @@ impl LLMAgent {
         provider: Arc<dyn LLMProvider>,
         initial_session_id: Option<String>,
     ) -> Self {
-        let client = LLMClient::new(provider.clone());
+        Self::with_initial_session_inner(config, provider, initial_session_id, Default::default())
+    }
+
+    /// Create a new LLM Agent with an enterprise billing scope.
+    #[cfg(feature = "enterprise")]
+    pub fn with_initial_session_billing(
+        config: LLMAgentConfig,
+        provider: Arc<dyn LLMProvider>,
+        initial_session_id: Option<String>,
+        billing: Option<crate::enterprise::metering::EnterpriseBillingConfig>,
+    ) -> Self {
+        Self::with_initial_session_inner(config, provider, initial_session_id, billing)
+    }
+
+    fn with_initial_session_inner(
+        config: LLMAgentConfig,
+        provider: Arc<dyn LLMProvider>,
+        initial_session_id: Option<String>,
+        billing: BillingOption,
+    ) -> Self {
+        let client = make_client(provider.clone(), &billing);
 
         let mut session = if let Some(sid) = initial_session_id {
-            ChatSession::with_id_str(&sid, LLMClient::new(provider.clone()))
+            ChatSession::with_id_str(&sid, make_client(provider.clone(), &billing))
         } else {
-            ChatSession::new(LLMClient::new(provider.clone()))
+            ChatSession::new(make_client(provider.clone(), &billing))
         };
 
         // 设置系统提示
@@ -541,6 +612,7 @@ impl LLMAgent {
             active_session_id: Arc::new(RwLock::new(session_id)),
             tools: Vec::new(),
             tool_executor: None,
+            tool_context: None,
             event_handler: None,
             plugins: Vec::new(),
             state: AgentState::Created,
@@ -554,6 +626,8 @@ impl LLMAgent {
             persistence_agent_id: None,
             budget_enforcer,
             budget_registered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(feature = "enterprise")]
+            enterprise_billing: billing,
         }
     }
 
@@ -606,7 +680,61 @@ impl LLMAgent {
         persistence_tenant_id: Option<uuid::Uuid>,
         persistence_agent_id: Option<uuid::Uuid>,
     ) -> Self {
-        let client = LLMClient::new(provider.clone());
+        Self::with_initial_session_async_inner(
+            config,
+            provider,
+            initial_session_id,
+            message_store,
+            session_store,
+            persistence_user_id,
+            persistence_tenant_id,
+            persistence_agent_id,
+            Default::default(),
+        )
+        .await
+    }
+
+    /// Create a new LLM Agent asynchronously with an enterprise billing scope.
+    #[cfg(feature = "enterprise")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn with_initial_session_async_billing(
+        config: LLMAgentConfig,
+        provider: Arc<dyn LLMProvider>,
+        initial_session_id: Option<String>,
+        message_store: Option<Arc<dyn crate::persistence::MessageStore + Send + Sync>>,
+        session_store: Option<Arc<dyn crate::persistence::SessionStore + Send + Sync>>,
+        persistence_user_id: Option<uuid::Uuid>,
+        persistence_tenant_id: Option<uuid::Uuid>,
+        persistence_agent_id: Option<uuid::Uuid>,
+        billing: Option<crate::enterprise::metering::EnterpriseBillingConfig>,
+    ) -> Self {
+        Self::with_initial_session_async_inner(
+            config,
+            provider,
+            initial_session_id,
+            message_store,
+            session_store,
+            persistence_user_id,
+            persistence_tenant_id,
+            persistence_agent_id,
+            billing,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn with_initial_session_async_inner(
+        config: LLMAgentConfig,
+        provider: Arc<dyn LLMProvider>,
+        initial_session_id: Option<String>,
+        message_store: Option<Arc<dyn crate::persistence::MessageStore + Send + Sync>>,
+        session_store: Option<Arc<dyn crate::persistence::SessionStore + Send + Sync>>,
+        persistence_user_id: Option<uuid::Uuid>,
+        persistence_tenant_id: Option<uuid::Uuid>,
+        persistence_agent_id: Option<uuid::Uuid>,
+        billing: BillingOption,
+    ) -> Self {
+        let client = make_client(provider.clone(), &billing);
 
         // Clone initial_session_id to avoid move issues
         let initial_session_id_clone = initial_session_id.clone();
@@ -645,7 +773,7 @@ impl LLMAgent {
             // Try loading from database
             match ChatSession::load(
                 session_uuid,
-                LLMClient::new(provider.clone()),
+                make_client(provider.clone(), &billing),
                 user_id,
                 agent_id,
                 tenant_id,
@@ -682,7 +810,7 @@ impl LLMAgent {
                     // Create session with correct user_id and agent_id, and persist to database
                     match ChatSession::with_id_and_stores_and_persist(
                         session_uuid,
-                        LLMClient::new(provider.clone()),
+                        make_client(provider.clone(), &billing),
                         user_id,
                         agent_id,
                         tenant_id,
@@ -708,7 +836,7 @@ impl LLMAgent {
                             // Fallback: If persistence fails, create in-memory session
                             let new_session = ChatSession::with_id_and_stores(
                                 session_uuid,
-                                LLMClient::new(provider.clone()),
+                                make_client(provider.clone(), &billing),
                                 user_id,
                                 agent_id,
                                 tenant_id,
@@ -729,9 +857,9 @@ impl LLMAgent {
             // 没有 persistence stores，创建普通会话
             // No persistence stores; creating standard session
             let mut session = if let Some(sid) = initial_session_id {
-                ChatSession::with_id_str(&sid, LLMClient::new(provider.clone()))
+                ChatSession::with_id_str(&sid, make_client(provider.clone(), &billing))
             } else {
-                ChatSession::new(LLMClient::new(provider.clone()))
+                ChatSession::new(make_client(provider.clone(), &billing))
             };
             if let Some(ref prompt) = config.system_prompt {
                 session = session.with_system(prompt.clone());
@@ -820,6 +948,7 @@ impl LLMAgent {
             active_session_id: Arc::new(RwLock::new(session_id)),
             tools: Vec::new(),
             tool_executor: None,
+            tool_context: None,
             event_handler: None,
             plugins: Vec::new(),
             state: AgentState::Created,
@@ -833,6 +962,8 @@ impl LLMAgent {
             persistence_agent_id,
             budget_enforcer,
             budget_registered,
+            #[cfg(feature = "enterprise")]
+            enterprise_billing: billing,
         }
     }
 
@@ -846,6 +977,45 @@ impl LLMAgent {
     /// Get LLM Client
     pub fn client(&self) -> &LLMClient {
         &self.client
+    }
+
+    /// Access the governance context currently attached to the agent.
+    pub fn tool_context(&self) -> Option<&ToolContext> {
+        self.tool_context.as_ref()
+    }
+
+    /// Access the enterprise billing scope configured for this agent.
+    #[cfg(feature = "enterprise")]
+    pub fn enterprise_billing(
+        &self,
+    ) -> Option<&crate::enterprise::metering::EnterpriseBillingConfig> {
+        self.enterprise_billing.as_ref()
+    }
+
+    /// Replace or clear the enterprise billing scope for this agent, its
+    /// client and all existing sessions.
+    #[cfg(feature = "enterprise")]
+    pub async fn set_enterprise_billing(
+        &mut self,
+        billing: Option<crate::enterprise::metering::EnterpriseBillingConfig>,
+    ) {
+        self.enterprise_billing = billing.clone();
+        self.client.set_enterprise_billing(billing.clone());
+        let sessions = self.sessions.read().await;
+        for session in sessions.values() {
+            session
+                .write()
+                .await
+                .set_enterprise_billing(billing.clone());
+        }
+    }
+
+    fn new_client(&self) -> LLMClient {
+        #[cfg(feature = "enterprise")]
+        let billing = self.enterprise_billing.clone();
+        #[cfg(not(feature = "enterprise"))]
+        let billing = ();
+        make_client(self.provider.clone(), &billing)
     }
 
     // ========================================================================
@@ -873,7 +1043,7 @@ impl LLMAgent {
     /// agent.chat_with_session(&session_id, "Hello").await?;
     /// ```
     pub async fn create_session(&self) -> String {
-        let mut session = ChatSession::new(LLMClient::new(self.provider.clone()));
+        let mut session = ChatSession::new(self.new_client());
 
         // 使用动态 Prompt 模板（如果可用）
         // Use dynamic Prompt template (if available)
@@ -932,8 +1102,7 @@ impl LLMAgent {
             }
         }
 
-        let mut session =
-            ChatSession::with_id_str(&session_id, LLMClient::new(self.provider.clone()));
+        let mut session = ChatSession::with_id_str(&session_id, self.new_client());
 
         // 使用动态 Prompt 模板（如果可用）
         // Use dynamic Prompt template (if available)
@@ -1452,12 +1621,15 @@ impl LLMAgent {
 
         // ---- Record token usage ----
         if let Some(ref enforcer) = self.budget_enforcer {
-            let total_tokens = session_guard
-                .last_response_metadata()
-                .map(|m| u64::from(m.total_tokens))
-                .unwrap_or(0);
+            let (total_tokens, cost) = match session_guard.last_response_metadata() {
+                Some(m) => (
+                    u64::from(m.total_tokens),
+                    estimate_call_cost(&m.model, m.prompt_tokens, m.completion_tokens),
+                ),
+                None => (0, 0.0),
+            };
             enforcer
-                .record_usage(&self.config.agent_id, 0.0, total_tokens)
+                .record_usage(&self.config.agent_id, cost, total_tokens)
                 .await;
         }
 
@@ -1552,6 +1724,9 @@ impl LLMAgent {
             }
 
             builder = builder.with_tool_executor(executor.clone());
+            if let Some(ref ctx) = self.tool_context {
+                builder = builder.with_tool_context(ctx.clone());
+            }
             let response = builder.send_with_tools().await?;
             return response
                 .content()
@@ -1563,6 +1738,58 @@ impl LLMAgent {
         response
             .content()
             .map(|s| s.to_string())
+            .ok_or_else(|| LLMError::Other("No content in response".to_string()))
+    }
+
+    /// Run a single stateless chat request under an explicit enterprise
+    /// billing scope.
+    ///
+    /// The request uses the agent's provider, system prompt, temperature,
+    /// token limit, tools and tool context, but does not mutate any session
+    /// history. This is the metered path used by workflow `llm_agent` nodes so
+    /// every invocation can be billed to the workflow's tenant and user.
+    #[cfg(feature = "enterprise")]
+    pub async fn chat_with_billing_scope(
+        &self,
+        message: impl Into<String>,
+        billing: crate::enterprise::metering::EnterpriseBillingConfig,
+    ) -> LLMResult<String> {
+        let mut builder = self.client.chat().with_enterprise_billing(billing);
+        if let Some(ref system) = self.config.system_prompt {
+            builder = builder.system(system.clone());
+        }
+        if let Some(temp) = self.config.temperature {
+            builder = builder.temperature(temp);
+        }
+        if let Some(tokens) = self.config.max_tokens {
+            builder = builder.max_tokens(tokens);
+        }
+        if let Some(ref ctx) = self.tool_context {
+            builder = builder.with_tool_context(ctx.clone());
+        }
+        builder = builder.user(message.into());
+
+        if let Some(ref executor) = self.tool_executor {
+            let tools = if self.tools.is_empty() {
+                executor.available_tools().await?
+            } else {
+                self.tools.clone()
+            };
+            if !tools.is_empty() {
+                builder = builder.tools(tools);
+            }
+            builder = builder.with_tool_executor(executor.clone());
+            let response = builder.send_with_tools().await?;
+            return response
+                .content()
+                .map(str::to_string)
+                .ok_or_else(|| LLMError::Other("No content in response".to_string()));
+        }
+
+        let response = builder.send().await?;
+        response
+            .content()
+            .map(str::to_string)
             .ok_or_else(|| LLMError::Other("No content in response".to_string()))
     }
 
@@ -1619,6 +1846,11 @@ impl LLMAgent {
         // Update the tools within the session
         // 注意：这需要重新创建 session，因为 with_tools 消耗 self
         // Note: This requires session recreation as with_tools consumes self
+    }
+
+    /// Attach a governance context propagated to tool calls.
+    pub fn set_tool_context(&mut self, ctx: Option<ToolContext>) {
+        self.tool_context = ctx;
     }
 
     /// 设置事件处理器
@@ -2187,11 +2419,14 @@ impl LLMAgent {
 
                     // Record token usage for budget enforcement
                     if let Some(ref enforcer) = budget_enforcer {
-                        let total_tokens = metadata
-                            .as_ref()
-                            .map(|m| u64::from(m.total_tokens))
-                            .unwrap_or(0);
-                        enforcer.record_usage(&agent_id, 0.0, total_tokens).await;
+                        let (total_tokens, cost) = match metadata.as_ref() {
+                            Some(m) => (
+                                u64::from(m.total_tokens),
+                                estimate_call_cost(&m.model, m.prompt_tokens, m.completion_tokens),
+                            ),
+                            None => (0, 0.0),
+                        };
+                        enforcer.record_usage(&agent_id, cost, total_tokens).await;
                     }
 
                     if let Some(handler) = event_handler_clone {
@@ -2296,11 +2531,14 @@ impl LLMAgent {
 
                     // Record token usage for budget enforcement
                     if let Some(ref enforcer) = budget_enforcer {
-                        let total_tokens = metadata
-                            .as_ref()
-                            .map(|m| u64::from(m.total_tokens))
-                            .unwrap_or(0);
-                        enforcer.record_usage(&agent_id, 0.0, total_tokens).await;
+                        let (total_tokens, cost) = match metadata.as_ref() {
+                            Some(m) => (
+                                u64::from(m.total_tokens),
+                                estimate_call_cost(&m.model, m.prompt_tokens, m.completion_tokens),
+                            ),
+                            None => (0, 0.0),
+                        };
+                        enforcer.record_usage(&agent_id, cost, total_tokens).await;
                     }
 
                     // 调用 after_chat 钩子（带元数据）
@@ -2347,6 +2585,7 @@ pub struct LLMAgentBuilder {
     max_tokens: Option<u32>,
     tools: Vec<Tool>,
     tool_executor: Option<Arc<dyn ToolExecutor>>,
+    tool_context: Option<ToolContext>,
     event_handler: Option<Box<dyn LLMAgentEventHandler>>,
     plugins: Vec<Box<dyn AgentPlugin>>,
     custom_config: HashMap<String, String>,
@@ -2364,6 +2603,9 @@ pub struct LLMAgentBuilder {
     persistence_agent_id: Option<uuid::Uuid>,
     /// Token-budget configuration for auto-summarization and graceful halt.
     token_budget_config: Option<crate::llm::token_budget::TokenBudgetConfig>,
+    /// Optional enterprise billing scope applied to every LLM call.
+    #[cfg(feature = "enterprise")]
+    enterprise_billing: Option<crate::enterprise::metering::EnterpriseBillingConfig>,
 }
 
 impl Default for LLMAgentBuilder {
@@ -2385,6 +2627,7 @@ impl LLMAgentBuilder {
             max_tokens: None,
             tools: Vec::new(),
             tool_executor: None,
+            tool_context: None,
             event_handler: None,
             plugins: Vec::new(),
             custom_config: HashMap::new(),
@@ -2399,6 +2642,8 @@ impl LLMAgentBuilder {
             persistence_tenant_id: None,
             persistence_agent_id: None,
             token_budget_config: None,
+            #[cfg(feature = "enterprise")]
+            enterprise_billing: None,
         }
     }
 
@@ -2462,6 +2707,12 @@ impl LLMAgentBuilder {
     /// Set the tool executor
     pub fn with_tool_executor(mut self, executor: Arc<dyn ToolExecutor>) -> Self {
         self.tool_executor = Some(executor);
+        self
+    }
+
+    /// Set the governance context propagated to tool calls.
+    pub fn with_tool_context(mut self, ctx: ToolContext) -> Self {
+        self.tool_context = Some(ctx);
         self
     }
 
@@ -2545,6 +2796,31 @@ impl LLMAgentBuilder {
         let event_handler: Box<dyn LLMAgentEventHandler> = Box::new(plugin);
         self.plugins.push(plugin_box);
         self.event_handler = Some(event_handler);
+        self
+    }
+
+    /// Attach an enterprise billing scope to every LLM call made by the agent.
+    #[cfg(feature = "enterprise")]
+    pub fn with_enterprise_billing(
+        mut self,
+        billing: crate::enterprise::metering::EnterpriseBillingConfig,
+    ) -> Self {
+        self.enterprise_billing = Some(billing);
+        self
+    }
+
+    /// Convenience helper attaching enterprise billing services for a tenant
+    /// and optional user.
+    #[cfg(feature = "enterprise")]
+    pub fn with_billing_services(
+        mut self,
+        services: Arc<crate::enterprise::EnterpriseServices>,
+        tenant_id: uuid::Uuid,
+        user_id: Option<uuid::Uuid>,
+    ) -> Self {
+        self.enterprise_billing = Some(crate::enterprise::metering::EnterpriseBillingConfig::new(
+            services, tenant_id, user_id,
+        ));
         self
     }
 
@@ -2771,7 +3047,16 @@ impl LLMAgentBuilder {
             token_budget_config: self.token_budget_config.clone(),
         };
 
+        #[cfg(feature = "enterprise")]
+        let mut agent = LLMAgent::with_initial_session_billing(
+            config,
+            provider,
+            self.session_id,
+            self.enterprise_billing.clone(),
+        );
+        #[cfg(not(feature = "enterprise"))]
         let mut agent = LLMAgent::with_initial_session(config, provider, self.session_id);
+        agent.tool_context = self.tool_context;
 
         // 设置Prompt模板插件
         // Set Prompt template plugin
@@ -2841,7 +3126,16 @@ impl LLMAgentBuilder {
             token_budget_config: self.token_budget_config.clone(),
         };
 
+        #[cfg(feature = "enterprise")]
+        let mut agent = LLMAgent::with_initial_session_billing(
+            config,
+            provider,
+            self.session_id,
+            self.enterprise_billing.clone(),
+        );
+        #[cfg(not(feature = "enterprise"))]
         let mut agent = LLMAgent::with_initial_session(config, provider, self.session_id);
+        agent.tool_context = self.tool_context;
 
         if let Some(executor) = self.tool_executor {
             agent.set_tools(self.tools, executor);
@@ -2952,6 +3246,20 @@ impl LLMAgentBuilder {
 
         // 使用异步方法，支持从数据库加载
         // Use asynchronous method, supporting loading from database
+        #[cfg(feature = "enterprise")]
+        let mut agent = LLMAgent::with_initial_session_async_billing(
+            config,
+            provider,
+            self.session_id,
+            self.message_store,
+            self.session_store,
+            self.persistence_user_id,
+            persistence_tenant_id,
+            self.persistence_agent_id,
+            self.enterprise_billing.clone(),
+        )
+        .await;
+        #[cfg(not(feature = "enterprise"))]
         let mut agent = LLMAgent::with_initial_session_async(
             config,
             provider,
