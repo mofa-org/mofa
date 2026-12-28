@@ -251,6 +251,10 @@ impl InferenceOrchestrator {
                 } else {
                     pool.touch(model_id);
                 }
+                // An already-loaded model may have been degraded on load.
+                let actual_precision = pool
+                    .get(model_id)
+                    .map_or(request.preferred_precision, |entry| entry.precision);
                 drop(pool);
 
                 InferenceResult {
@@ -261,7 +265,7 @@ impl InferenceOrchestrator {
                     routed_to: RoutedBackend::Local {
                         model_id: model_id.clone(),
                     },
-                    actual_precision: request.preferred_precision,
+                    actual_precision,
                 }
             }
             RoutingDecision::UseLocalDegraded {
@@ -404,9 +408,18 @@ impl InferenceOrchestrator {
     ///   responsible for attempting priority-weighted eviction before a final
     ///   rejection.
     ///
+    /// A model that is already loaded is always admitted: its memory is part of
+    /// the pool total, so reusing it allocates nothing.
+    ///
     /// Memory is always read from ModelPool — no separate counter to get out of sync.
     fn evaluate_admission(&self, request: &InferenceRequest) -> AdmissionOutcome {
-        let current_mb = self.model_pool.lock().unwrap().total_memory_mb();
+        let current_mb = {
+            let pool = self.model_pool.lock().unwrap();
+            if pool.is_loaded(&request.model_id) {
+                return AdmissionOutcome::Accept;
+            }
+            pool.total_memory_mb()
+        };
         let projected_mb = current_mb + request.required_memory_mb;
         let capacity = self.config.memory_capacity_mb;
 
@@ -480,6 +493,7 @@ impl InferenceOrchestrator {
 mod tests {
     use super::*;
     use crate::hardware::{CpuFamily, GpuType, HardwareCapability, OsClassification};
+    use crate::inference::types::Precision;
 
     fn test_hardware() -> HardwareCapability {
         HardwareCapability {
@@ -549,6 +563,50 @@ mod tests {
                 provider: "openai".into()
             }
         );
+    }
+
+    /// A model that is already in the pool needs no extra memory, so a repeat
+    /// request must be served locally instead of counting the model twice.
+    #[test]
+    fn test_repeat_request_for_loaded_model_stays_local() {
+        for policy in [
+            RoutingPolicy::LocalFirstWithCloudFallback,
+            RoutingPolicy::LocalOnly,
+        ] {
+            let mut config = test_config();
+            config.routing_policy = policy;
+            let mut orch = InferenceOrchestrator::with_hardware(config, test_hardware());
+
+            // 13312 / 24576 = 54.2%; counted twice it would be 108.3%.
+            let req = InferenceRequest::new("llama-3-13b", "Hello", 13312);
+            for _ in 0..2 {
+                assert_eq!(
+                    orch.infer(&req).routed_to,
+                    RoutedBackend::Local {
+                        model_id: "llama-3-13b".into()
+                    }
+                );
+            }
+            assert_eq!(orch.allocated_memory_mb(), 13312);
+        }
+    }
+
+    /// Reusing a model that was loaded at a degraded precision must report the
+    /// precision it is actually loaded at, not the one the request asked for.
+    #[test]
+    fn test_repeat_request_reports_loaded_precision() {
+        let mut config = test_config();
+        config.memory_capacity_mb = 10_000;
+        config.routing_policy = RoutingPolicy::DegradationLadder;
+        let mut hardware = test_hardware();
+        hardware.available_memory_bytes = 10_000 * 1024 * 1024;
+        let mut orch = InferenceOrchestrator::with_hardware(config, hardware);
+
+        // 12000 MB at F16 does not fit, so the ladder loads it at Q8 (6000 MB).
+        let req = InferenceRequest::new("llama-3-13b", "Hello", 12_000);
+        assert_eq!(orch.infer(&req).actual_precision, Precision::Q8);
+        assert_eq!(orch.infer(&req).actual_precision, Precision::Q8);
+        assert_eq!(orch.allocated_memory_mb(), 6_000);
     }
 
     #[test]
