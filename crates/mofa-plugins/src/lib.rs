@@ -149,7 +149,7 @@ impl LLMClient for OpenAIClient {
         // Mock implementation, should call OpenAI API in reality
         debug!(
             "OpenAI generating response for prompt: {}...",
-            &prompt[..prompt.len().min(50)]
+            prompt.chars().take(50).collect::<String>()
         );
         Ok(format!(
             "[{}] Generated response to: {}",
@@ -196,7 +196,7 @@ impl LLMClient for OpenAIClient {
         // Mock embedding vector
         debug!(
             "OpenAI generating embedding for text: {}...",
-            &text[..text.len().min(50)]
+            text.chars().take(50).collect::<String>()
         );
         Ok(vec![0.1, 0.2, 0.3, 0.4, 0.5])
     }
@@ -1653,5 +1653,23 @@ mod tests {
 
         assert_eq!(config.get_i64("timeout"), Some(30));
         assert_eq!(config.get_bool("enabled"), Some(true));
+    }
+
+    /// Log previews must not split a multi-byte character: byte 50 of a Chinese
+    /// text (3 bytes per character) is inside the 17th character.
+    #[tokio::test]
+    async fn test_openai_client_long_non_ascii_text() {
+        // The previews are only built when debug logging is enabled.
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_test_writer()
+                .finish(),
+        );
+        let client = OpenAIClient::new(LLMPluginConfig::default());
+        let text = "你好".repeat(20);
+
+        assert!(client.generate(&text).await.unwrap().contains(&text));
+        assert!(!client.embedding(&text).await.unwrap().is_empty());
     }
 }
