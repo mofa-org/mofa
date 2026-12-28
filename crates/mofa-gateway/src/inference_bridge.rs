@@ -118,7 +118,7 @@ impl InferenceBridge {
         // Demo logging for visualization
         println!("Routing request via InferenceOrchestrator");
         println!("  Model: {}", request.model);
-        println!("  Prompt: {}", &prompt[..prompt.len().min(50)]);
+        println!("  Prompt: {}", prompt.chars().take(50).collect::<String>());
 
         // Create inference request
         let inference_request = InferenceRequest::new(
