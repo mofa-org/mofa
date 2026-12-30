@@ -87,30 +87,29 @@ impl VectorStore for InMemoryVectorStore {
             )));
         }
 
-        let mut scored: Vec<SearchResult> = self
+        let mut scored: Vec<(&DocumentChunk, f32)> = self
             .chunks
             .values()
             .map(|chunk| {
                 let score = compute_similarity(&chunk.embedding, query_embedding, self.metric);
-                SearchResult::from_chunk(chunk, score)
+                (chunk, score)
             })
-            .filter(|result| {
+            .filter(|(_, score)| {
                 if let Some(t) = threshold {
-                    result.score >= t
+                    *score >= t
                 } else {
                     true
                 }
             })
             .collect();
 
-        scored.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         scored.truncate(top_k);
 
-        Ok(scored)
+        Ok(scored
+            .into_iter()
+            .map(|(chunk, score)| SearchResult::from_chunk(chunk, score))
+            .collect())
     }
 
     async fn delete(&mut self, id: &str) -> AgentResult<bool> {
@@ -171,6 +170,56 @@ mod tests {
 
     fn make_chunk(id: &str, text: &str, embedding: Vec<f32>) -> DocumentChunk {
         DocumentChunk::new(id, text, embedding)
+    }
+
+    #[tokio::test]
+    async fn test_search_preserves_owned_result_semantics() {
+        for metric in [
+            SimilarityMetric::Cosine,
+            SimilarityMetric::Euclidean,
+            SimilarityMetric::DotProduct,
+        ] {
+            let mut store = InMemoryVectorStore::new(metric);
+            for i in 0..12 {
+                store
+                    .upsert(
+                        make_chunk(
+                            &i.to_string(),
+                            &"payload".repeat(100),
+                            vec![(i % 3) as f32, 1.0],
+                        )
+                        .with_metadata("source", &i.to_string()),
+                    )
+                    .await
+                    .unwrap();
+            }
+            for top_k in [0, 1, 5, 20] {
+                for threshold in [None, Some(0.5), Some(f32::INFINITY), Some(f32::NAN)] {
+                    let mut expected: Vec<_> = store
+                        .chunks
+                        .values()
+                        .map(|chunk| {
+                            SearchResult::from_chunk(
+                                chunk,
+                                compute_similarity(&chunk.embedding, &[1.0, 1.0], metric),
+                            )
+                        })
+                        .filter(|result| threshold.is_none_or(|t| result.score >= t))
+                        .collect();
+                    expected.sort_by(|a, b| {
+                        b.score
+                            .partial_cmp(&a.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    expected.truncate(top_k);
+                    let actual = store.search(&[1.0, 1.0], top_k, threshold).await.unwrap();
+                    assert_eq!(
+                        serde_json::to_value(actual).unwrap(),
+                        serde_json::to_value(expected).unwrap()
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
