@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::fs;
@@ -130,7 +131,11 @@ pub trait SessionStorage: Send + Sync {
 // JSONL file storage implementation
 // ============================================================================
 
-/// JSONL file-based session storage
+/// JSONL file-based session storage.
+///
+/// New filenames are fixed-length key digests. Legacy sanitized filenames are
+/// read and deleted only when their header identifies the requested key. Saving
+/// a legacy session writes the new format; existing overwritten data cannot be recovered.
 pub struct JsonlSessionStorage {
     sessions_dir: PathBuf,
 }
@@ -148,6 +153,11 @@ impl JsonlSessionStorage {
 
     /// Get the file path for a session
     fn session_file(&self, key: &str) -> PathBuf {
+        let digest = Sha256::digest(key.as_bytes());
+        self.sessions_dir.join(format!("session-{digest:x}.jsonl"))
+    }
+
+    fn legacy_session_file(&self, key: &str) -> PathBuf {
         let safe_key = key.replace(
             |c: char| !c.is_alphanumeric() && c != '-' && c != ':' && c != '_',
             "_",
@@ -155,9 +165,18 @@ impl JsonlSessionStorage {
         self.sessions_dir.join(format!("{}.jsonl", safe_key))
     }
 
+    fn existing_session_file(&self, key: &str) -> PathBuf {
+        let file = self.session_file(key);
+        if file.exists() {
+            file
+        } else {
+            self.legacy_session_file(key)
+        }
+    }
+
     /// Load a session from file
     async fn load_session(&self, key: &str) -> AgentResult<Option<Session>> {
-        let session_file = self.session_file(key);
+        let session_file = self.existing_session_file(key);
         if !session_file.exists() {
             return Ok(None);
         }
@@ -176,11 +195,11 @@ impl JsonlSessionStorage {
             AgentError::SerializationError(format!("Failed to parse session header: {}", e))
         })?;
 
-        let key = header_data
-            .get("key")
-            .and_then(|v| v.as_str())
-            .unwrap_or(key)
-            .to_string();
+        // A legacy sanitized filename may belong to a different session.
+        if header_data.get("key").and_then(|v| v.as_str()) != Some(key) {
+            return Ok(None);
+        }
+        let key = key.to_string();
 
         let created_at = header_data
             .get("created_at")
@@ -219,6 +238,11 @@ impl SessionStorage for JsonlSessionStorage {
 
     async fn save(&self, session: &Session) -> AgentResult<()> {
         let session_file = self.session_file(&session.key);
+        if session_file.exists() && self.load_session(&session.key).await?.is_none() {
+            return Err(AgentError::SerializationError(
+                "Session filename belongs to a different key".to_string(),
+            ));
+        }
 
         // Ensure directory exists
         if let Some(parent) = session_file.parent() {
@@ -253,15 +277,19 @@ impl SessionStorage for JsonlSessionStorage {
     }
 
     async fn delete(&self, key: &str) -> AgentResult<bool> {
-        let session_file = self.session_file(key);
-        if session_file.exists() {
+        let mut deleted = false;
+        // Remove both the new file and an owned legacy copy, if present.
+        for _ in 0..2 {
+            let session_file = self.existing_session_file(key);
+            if !session_file.exists() || self.load_session(key).await?.is_none() {
+                break;
+            }
             fs::remove_file(&session_file).await.map_err(|e| {
                 AgentError::IoError(format!("Failed to remove session file: {}", e))
             })?;
-            Ok(true)
-        } else {
-            Ok(false)
+            deleted = true;
         }
+        Ok(deleted)
     }
 
     async fn list(&self) -> AgentResult<Vec<String>> {
@@ -299,6 +327,8 @@ impl SessionStorage for JsonlSessionStorage {
             }
         }
 
+        keys.sort();
+        keys.dedup();
         Ok(keys)
     }
 }
@@ -491,6 +521,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_jsonl_distinct_keys_remain_independent() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = JsonlSessionStorage::new(temp_dir.path()).await.unwrap();
+        let keys = ["customer/a", "customer_a", "customer?a", "Customer/a"];
+        for key in keys {
+            let mut session = Session::new(key);
+            session.add_message("user", key);
+            storage.save(&session).await.unwrap();
+        }
+        for key in keys {
+            let session = storage.load(key).await.unwrap().unwrap();
+            assert_eq!(session.key, key);
+            assert_eq!(session.messages[0].content, key);
+        }
+        assert_eq!(storage.list().await.unwrap().len(), keys.len());
+        assert!(storage.delete(keys[0]).await.unwrap());
+        assert!(storage.load(keys[0]).await.unwrap().is_none());
+        for key in &keys[1..] {
+            assert!(storage.load(key).await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_jsonl_legacy_session_ownership() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = JsonlSessionStorage::new(temp_dir.path()).await.unwrap();
+        let legacy_path = storage.sessions_dir.join("customer_a.jsonl");
+        fs::write(&legacy_path, r#"{"key":"customer/a"}"#)
+            .await
+            .unwrap();
+        assert!(storage.load("customer_a").await.unwrap().is_none());
+        storage.save(&Session::new("customer_a")).await.unwrap();
+        assert_eq!(
+            storage.load("customer/a").await.unwrap().unwrap().key,
+            "customer/a"
+        );
+        storage.save(&Session::new("customer/a")).await.unwrap();
+        assert_eq!(storage.list().await.unwrap().len(), 2);
+        assert!(storage.delete("customer/a").await.unwrap());
+        assert!(!legacy_path.exists());
+        assert!(storage.load("customer/a").await.unwrap().is_none());
+        assert!(storage.load("customer_a").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn test_session_manager() {
         let temp_dir = TempDir::new().unwrap();
         let manager = SessionManager::with_jsonl(temp_dir.path()).await.unwrap();
@@ -551,7 +626,9 @@ mod tests {
             temp_dir
                 .path()
                 .join("sessions")
-                .join("nesting-test.jsonl")
+                .join(
+                    "session-b4c5d2c3e84472ca632c00a64f0bbf451315713c5ca8a6bb6123ec71ec2d5478.jsonl"
+                )
                 .exists()
         );
         assert!(!temp_dir.path().join("sessions").join("sessions").exists());
