@@ -7,6 +7,7 @@
 use super::core::{ReActAgent, ReActConfig, ReActResult, ReActStep, ReActTool};
 use crate::llm::{LLMAgent, LLMError, LLMResult};
 use ractor::{Actor, ActorProcessingErr, ActorRef};
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -287,7 +288,12 @@ async fn handle_message(
             let tool_count = if let Some(ref agent) = state.agent {
                 agent.get_tools().await.len()
             } else {
-                state.pending_tools.len()
+                state
+                    .pending_tools
+                    .iter()
+                    .map(|tool| tool.name())
+                    .collect::<HashSet<_>>()
+                    .len()
             };
 
             let status = ReActActorStatus {
@@ -632,4 +638,43 @@ pub struct AutoAgentResult {
     /// 耗时 (毫秒)
     /// Duration (milliseconds)
     pub duration_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::react::tools::{EchoTool, StringTool};
+
+    #[tokio::test]
+    async fn status_counts_unique_tool_names_before_and_after_initialization() -> LLMResult<()> {
+        let llm = Arc::new(
+            crate::llm::LLMAgentBuilder::new()
+                .with_provider(Arc::new(crate::llm::openai::OpenAIProvider::with_config(
+                    crate::llm::openai::OpenAIConfig::new("dummy".to_string()),
+                )))
+                .build(),
+        );
+        let (actor, handle) = spawn_react_actor(
+            "unique-tool-count",
+            llm,
+            ReActConfig::default().with_max_iterations(0),
+            vec![Arc::new(EchoTool), Arc::new(EchoTool)],
+        )
+        .await?;
+
+        let initial = actor.get_status().await?.tool_count;
+        actor.register_tool(Arc::new(StringTool))?;
+        let distinct = actor.get_status().await?.tool_count;
+        actor.register_tool(Arc::new(EchoTool))?;
+        let before = actor.get_status().await?.tool_count;
+        let _ = actor.run_task("initialize only").await?;
+        let after = actor.get_status().await?.tool_count;
+        actor.register_tool(Arc::new(EchoTool))?;
+        let replaced = actor.get_status().await?.tool_count;
+        actor.stop()?;
+        handle.await.expect("actor stops");
+
+        assert_eq!((initial, distinct, before, after, replaced), (1, 2, 2, 2, 2));
+        Ok(())
+    }
 }
